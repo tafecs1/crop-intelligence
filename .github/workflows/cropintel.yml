@@ -1,29 +1,59 @@
-name: CropIntel weekly
+name: CropIntel
 
 on:
   schedule:
-    - cron: '30 20 * * 0'          # every Monday 02:00 IST (Sunday 20:30 UTC)
+    # v4.6 schedule – repo variable CROPINTEL_SCHEDULE (Settings → Secrets and variables → Actions → Variables):
+    #   monthly (default / not set) = ALL INDIA on the 2nd of every month
+    #   weekly                      = every Monday, states from CROPINTEL_STATES (not set = all India); no monthly run
+    #   both                        = monthly all-India + weekly CROPINTEL_STATES
+    - cron: '30 20 1 * *'          # 2nd of every month 02:00 IST (1st 20:30 UTC) – just after the Earth Engine quota reset
+    - cron: '30 20 * * 0'          # every Monday 02:00 IST (Sunday 20:30 UTC); also keeps the shared cache alive
   workflow_dispatch:
     inputs:
       state_filter:
-        description: 'States, comma-separated (empty = ALL INDIA), e.g. Tamil Nadu,Kerala'
+        description: 'States, comma-separated, e.g. Tamil Nadu,Kerala – ALL = all India (empty = repo variable CROPINTEL_STATES, else all India)'
         required: false
         default: ''
       shards:
         description: 'Parallel Earth Engine extraction jobs'
         required: false
         default: '6'
+      rice_calibrate:
+        description: 'Rice threshold calibration table (true/false) – use with a single state'
+        required: false
+        default: 'false'
+      run_date:
+        description: 'Leave empty (set automatically when a run resumes itself)'
+        required: false
+        default: ''
+      resume_attempt:
+        description: 'Leave 0 (counts automatic resumes)'
+        required: false
+        default: '0'
 
 concurrency:
-  group: cropintel
+  # v4.8: GitHub keeps only ONE waiting run per group – a Monday keep-alive-only run must never replace a waiting resume run,
+  #       so it gets its own group
+  group: ${{ (github.event.schedule == '30 20 * * 0' && vars.CROPINTEL_SCHEDULE != 'weekly' && vars.CROPINTEL_SCHEDULE != 'both') && 'cropintel-keepalive' || 'cropintel' }}
   cancel-in-progress: false
 
 env:
-  STATE_FILTER: ${{ github.event.inputs.state_filter || '' }}
+  # v4.6: monthly schedule = ALL INDIA; weekly schedule = CROPINTEL_STATES (not set = all India);
+  #       manual run = the States box (ALL = all India), else CROPINTEL_STATES, else all India.
+  STATE_FILTER: ${{ github.event.schedule == '30 20 1 * *' && 'ALL' || (github.event.inputs.state_filter || vars.CROPINTEL_STATES || 'ALL') }}
+  EXTRACT_BUDGET_MIN: '240'        # v4.8: start no new Earth Engine work after 4 h (step limit 320 min; one restricted-mode batch can take ~1 h, plus up to 45 min of 429 waits)
+  RICE_CALIBRATE: ${{ github.event.inputs.rice_calibrate || 'false' }}
+  # chosen rice thresholds: Settings → Secrets and variables → Actions → Variables (empty = defaults in crop_intel.py)
+  RICE_VH_FLOOD_DB: ${{ vars.RICE_VH_FLOOD_DB }}
+  RICE_VV_FLOOD_DB: ${{ vars.RICE_VV_FLOOD_DB }}
+  RICE_VH_DROP_DB: ${{ vars.RICE_VH_DROP_DB }}
+  RICE_VH_RISE_DB: ${{ vars.RICE_VH_RISE_DB }}
   PYTHONUNBUFFERED: '1'
 
 jobs:
   setup:
+    # v4.6: which scheduled runs go is set by CROPINTEL_SCHEDULE (monthly | weekly | both); manual runs always go
+    if: ${{ github.event_name != 'schedule' || (github.event.schedule == '30 20 1 * *' && vars.CROPINTEL_SCHEDULE != 'weekly') || (github.event.schedule == '30 20 * * 0' && (vars.CROPINTEL_SCHEDULE == 'weekly' || vars.CROPINTEL_SCHEDULE == 'both')) }}
     runs-on: ubuntu-latest
     outputs:
       run_date: ${{ steps.p.outputs.run_date }}
@@ -32,13 +62,26 @@ jobs:
     steps:
       - id: p
         run: |
-          N="${{ github.event.inputs.shards || '6' }}"
-          echo "run_date=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
+          N="${{ github.event.schedule == '30 20 1 * *' && (vars.CROPINTEL_MONTHLY_SHARDS || '10') || (github.event.inputs.shards || vars.CROPINTEL_SHARDS || '6') }}"
+          D="${{ github.event.inputs.run_date }}"
+          echo "run_date=${D:-$(TZ=Asia/Kolkata date +%F)}" >> "$GITHUB_OUTPUT"
           echo "count=$N" >> "$GITHUB_OUTPUT"
           echo "shards=$(python3 -c "import json;print(json.dumps(list(range($N))))")" >> "$GITHUB_OUTPUT"
 
+  tests:                             # v4.0 automated tests (synthetic data, no Earth Engine) – extraction starts only if they pass
+    if: ${{ github.event_name != 'schedule' || (github.event.schedule == '30 20 1 * *' && vars.CROPINTEL_SCHEDULE != 'weekly') || (github.event.schedule == '30 20 * * 0' && (vars.CROPINTEL_SCHEDULE == 'weekly' || vars.CROPINTEL_SCHEDULE == 'both')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -q tests
+
   extract:                           # Earth Engine extraction, split by state across parallel jobs
-    needs: setup
+    needs: [setup, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -59,27 +102,32 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Restore Earth Engine cache (previous weeks – reuses unchanged past months)
-        uses: actions/cache@v4
+      - name: Restore the shared Earth Engine cache (finished half-years + same-day work of an interrupted run)
+        uses: actions/cache/restore@v4
         with:
           path: work/cache
-          key: ee-cache-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: ee-cache-${{ matrix.shard }}-
-      - name: Drop cache files older than 20 days (keeps the cache small)
-        run: find work/cache -name '*.json' -mtime +20 -delete 2>/dev/null || true
+          key: ee-cache-all-${{ github.run_id }}
+          restore-keys: ee-cache-all-
       - run: python crop_intel.py
-      - uses: actions/upload-artifact@v4
+        timeout-minutes: 320          # v4.8: leaves time to upload what was finished before the 350-min job limit
+      - uses: actions/upload-artifact@v4          # v4.6: only the cache files this shard used (crop_intel.py → work/shard_out)
+        if: always()                  # v4.8: also after a crash / step timeout – finished batches are never lost
         with:
           name: cache-shard-${{ matrix.shard }}
-          path: work/cache
+          path: work/shard_out
           retention-days: 3
 
   build:                             # full pipeline from the cache → 8 tabs in the Google Sheet + Excel artifact
     needs: [setup, extract]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.setup.result == 'success' }}    # v4.6: never run when the weekly schedule was skipped
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    permissions:
+      contents: write                # v4.8: commit data/last_run.json
+    outputs:
+      resume: ${{ steps.chk.outputs.resume }}
     env:
+      SHARD_TOTAL: ${{ needs.setup.outputs.count }}     # v4.7: crashed shards → automatic resume
       RUN_DATE: ${{ needs.setup.outputs.run_date }}
       EE_KEY_JSON: ${{ secrets.EE_KEY_JSON }}
       EE_PROJECT: ${{ secrets.EE_PROJECT }}
@@ -92,6 +140,12 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: pip install -r requirements.txt
+      - name: Restore the shared Earth Engine cache (so saving it below keeps all states' finished half-years)
+        uses: actions/cache/restore@v4
+        with:
+          path: work/cache
+          key: ee-cache-all-${{ github.run_id }}
+          restore-keys: ee-cache-all-
       - uses: actions/download-artifact@v4
         with:
           pattern: cache-shard-*
@@ -102,10 +156,70 @@ jobs:
         with:
           path: work/ggcmi
           key: ggcmi-phase3-v1.01
+      - name: Restore CROPGRIDS crop-mix table (downloaded automatically on the first run)
+        uses: actions/cache@v4
+        with:
+          path: work/cropgrids
+          key: cropgrids-v1.07-india
       - run: python crop_intel.py
+      - name: Save the shared Earth Engine cache (pruned by crop_intel.py; also after a stopped run, for the resume)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: work/cache
+          key: ee-cache-all-${{ github.run_id }}
+      - id: chk                    # v4.5: crop_intel.py writes work/RESUME_NEEDED when extraction stopped on the time budget
+        if: always()
+        run: |
+          if [ -f work/RESUME_NEEDED ]; then echo "resume=true" >> "$GITHUB_OUTPUT"; else echo "resume=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Record the run in the repo (data/last_run.json) – keeps the monthly schedule alive
+        # v4.8: GitHub disables scheduled workflows after 60 days without repository activity; this small commit is that activity
+        if: success()
+        run: |
+          [ -f work/last_run.json ] || exit 0
+          cp work/last_run.json data/last_run.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/last_run.json
+          git commit -m "CropIntel run ${RUN_DATE} (automatic run record)" || exit 0
+          for i in 1 2 3; do git pull --rebase --quiet && git push --quiet && exit 0; sleep 10; done
+          echo "::warning::Could not push data/last_run.json (the Sheet was still written)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: CropIntel-Excel-${{ needs.setup.outputs.run_date }}
-          path: work/Crop_Intelligence_*.xlsx
+          path: |
+            work/Crop_Intelligence_*.xlsx
+            work/stage_report.md
+            work/crop_phenology_db.csv
+            work/validation_report.xlsx
           retention-days: 30
+
+  resume:                            # v4.5: automatic same-date re-run when the time budget stopped extraction (max 3 resumes)
+    needs: [setup, build]
+    # v4.8: up to CROPINTEL_MAX_RESUMES automatic resumes (default 6 ≈ 1.5 days) – an all-India month can outlast 3 in restricted mode
+    if: ${{ always() && needs.build.outputs.resume == 'true' && fromJSON(github.event.inputs.resume_attempt || '0') < fromJSON(vars.CROPINTEL_MAX_RESUMES || '6') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          N=$(( ${{ github.event.inputs.resume_attempt || '0' }} + 1 ))
+          echo "Resume $N/${{ vars.CROPINTEL_MAX_RESUMES || '6' }} for run date ${{ needs.setup.outputs.run_date }} (cached batches are reused)"
+          gh workflow run cropintel.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" \
+            -f state_filter="${{ env.STATE_FILTER }}" -f shards="${{ needs.setup.outputs.count }}" \
+            -f rice_calibrate="${{ env.RICE_CALIBRATE }}" -f run_date="${{ needs.setup.outputs.run_date }}" \
+            -f resume_attempt="$N"
+
+  keepalive:                         # v4.6: GitHub deletes caches unused for 7 days – touch the shared cache every Monday
+    if: ${{ github.event.schedule == '30 20 * * 0' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: work/cache
+          key: ee-cache-all-keepalive
+          restore-keys: ee-cache-all-
+      - run: echo "Shared cache files kept alive:" && (ls work/cache 2>/dev/null | wc -l)
