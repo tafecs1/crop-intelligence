@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CropIntel – All-India tehsil crop intelligence → Google Sheet (8 tabs).
 
-GitHub Actions port of the Colab notebook Crop_Intelligence_FINAL v3.3. The crop / stage LOGIC IS UNCHANGED.
+GitHub Actions port of the Colab notebook Crop_Intelligence_FINAL v3.4. The crop / stage LOGIC IS UNCHANGED.
 Only the Colab-specific parts differ:
   * secrets come from environment variables (EE_KEY_JSON, CROP_SHEET_ID, EE_PROJECT, optional SHEETS_KEY_JSON);
   * files live in ./work (cache, downloads, Excel) and ./data (optional inputs you commit);
@@ -20,14 +20,15 @@ EE_SECRET_NAME = 'EE_KEY_JSON'
 SHEET_SECRET   = 'CROP_SHEET_ID'
 SHEET_ID       = os.environ.get('CROP_SHEET_ID', '')               # GitHub secret CROP_SHEET_ID (Sheet ID or link)
 EE_PROJECT     = os.environ.get('EE_PROJECT', '')                  # GitHub secret EE_PROJECT
-SHEETS_AUTH    = 'service_account'          # GitHub: service account only (share the Sheet with it as Editor)
+SHEETS_AUTH    = 'auto'                     # 'auto' = try the Sheets JSON key, then your own Google login (recommended)
+                                            # 'upload_key' | 'same_key' | 'google_login' to force one method
 
 # Tehsil boundaries: LGD sub-districts (direct download, no Earth Engine asset needed)
 BHARATLAS         = "https://bharatlas.com/api/v1"
 TEHSIL_SOURCE_URL = "https://bharatlas.com/api/dl/admin/subdistricts/LGD_Subdistricts.parquet"
 SIMPLIFY_DEG      = 0.002                   # boundary simplification (~200 m) so polygons can be sent to Earth Engine
 BOUNDARY_UNIT = 'Tehsil / Sub-district (LGD)'
-STATE_FILTER  = [x.strip() for x in os.environ.get('STATE_FILTER', '').split(',') if x.strip()]   # empty = ALL INDIA; e.g. 'Tamil Nadu,Kerala'
+STATE_FILTER  = [x.strip() for x in os.environ.get('STATE_FILTER', '').split(',') if x.strip() and x.strip().upper() != 'ALL']   # empty or ALL = ALL INDIA; e.g. 'Tamil Nadu,Kerala'
 
 WORK_DIR     = os.path.abspath(os.environ.get('CROP_WORK_DIR', 'work'))   # run folder (cache, downloads, Excel)
 INPUT_DIR    = os.path.abspath(os.environ.get('CROP_INPUT_DIR', 'data'))  # optional input files committed to the repo
@@ -44,18 +45,35 @@ TREND_STEPS     = 12                        # 14-day NDVI steps (12 = 168 days)
 MIN_VALID_SHARE = 0.10                      # min clear-cropland share for a monthly value to count
 GAP_FILL        = True                      # fill cloud gaps in index tabs from measured values (marked grey)
 # ---- Sentinel-1 paddy rule (v3.1). v3.0 used VH < -18 dB / +3 dB over a 5-month window → rice on 3.7 Mha (≈3× official) – see audit
-RICE_VH_FLOOD_DB = -20.0                    # flooded field: VH below this (dB)            – REFS['S1_RICE']
-RICE_VV_FLOOD_DB = -15.0                    # … AND VV below this on the same date (open water); dry soil rarely meets both
-RICE_VH_DROP_DB  = 3.0                      # field must DROP into the flood (max VH 5-45 d before ≥ flood VH + this) – excludes always-dark soil/tank beds
-RICE_VH_RISE_DB  = 5.0                      # canopy growth after flooding: max VH ≥ 14 d after flood ≥ flood VH + this
+RICE_VH_FLOOD_DB = float(os.environ.get('RICE_VH_FLOOD_DB') or -20.0)                    # flooded field: VH below this (dB)            – REFS['S1_RICE']
+RICE_VV_FLOOD_DB = float(os.environ.get('RICE_VV_FLOOD_DB') or -15.0)                    # … AND VV below this on the same date (open water); dry soil rarely meets both
+RICE_VH_DROP_DB  = float(os.environ.get('RICE_VH_DROP_DB') or 3.0)                      # field must DROP into the flood (max VH 5-45 d before ≥ flood VH + this) – excludes always-dark soil/tank beds
+RICE_VH_RISE_DB  = float(os.environ.get('RICE_VH_RISE_DB') or 5.0)                      # canopy growth after flooding: max VH ≥ 14 d after flood ≥ flood VH + this
 RICE_FLOOD_LEAD_DAYS = 120                  # transplanting searched from SEASON_START − this (≈ early June for Rabi) so late-kharif rice still standing in
                                             # Nov (Odisha, WB, AP …) is captured; TN samba still uses the LATEST flood episode
 RICE_RECENT_DAYS = 35                       # flooded within this many days and no rise yet → "recently puddled / transplanted" (Probable)
 RICE_HARVEST_NDVI = 0.30                    # rice pixel ≥ 80 d after transplanting whose max NDVI in the last 30 d is below this → harvested
-WC_MIN_SHARE     = 0.25                     # 2021 winter-cereal map share of tehsil cropland needed to report wheat/barley without Govt/SPAM data
+# v3.4: wheat/barley from the 2021 winter-cereal map is reported ONLY with Govt APY or SPAM corroboration (the old "≥25 % of
+#       cropland" rule reported delta thaladi rice as wheat in Thanjavur)
+RICE_CALIBRATE   = os.environ.get('RICE_CALIBRATE', 'false').lower() == 'true' or False                    # True = also compute paddy area under RICE_CAL_SETS (one extra comparison table, more EE compute)
+RICE_CAL_SETS    = [(-20.0, -15.0, 3.0, 5.0), (-19.0, -14.0, 2.0, 4.0), (-18.0, -13.0, 2.0, 3.0)]   # (VH flood, VV flood, drop, rise) dB
 GGCMI_DIR        = f'{DRIVE_DIR}/ggcmi'   # GGCMI Phase 3 crop calendar (auto-downloaded from Zenodo, CC BY 4.0)
 GGCMI_URL        = 'https://zenodo.org/records/5062513/files/{f}?download=1'
 GGCMI_WINDOW_DAYS = 30                      # ± days around the GGCMI (multi-year average) planting day accepted as the sowing window
+# v3.5: CROPGRIDS 2020 (Tang et al. 2024, Scientific Data, CC BY 4.0) – 173 crops at 0.05° (~5.6 km); per-crop NetCDF files download
+#       automatically (no form, no login). Used to NAME the crops satellites cannot separate (replaces the manual APY/SPAM step).
+USE_CROPGRIDS   = True
+RICE_SCALE_M    = 20                        # v4.3: paddy rule evaluated on 20 m pixels (field scale). At SCALE_M = 100 Earth Engine
+                                            #       averaged each S1 scene to 100 m BEFORE the flood test, mixing paddy with bunds,
+                                            #       roads and trees (Thanjavur 7,152 vs 76,900 ha in RUN-20261124-143636). 0 = old behaviour.
+S1_SPECKLE_PX   = 1                         # v4.0: focal-median radius in pixels (1 = 3×3) applied to every Sentinel-1 scene; 0 = off
+RICE_WATER_CHECK = True                     # v4.0: paddy pixels must also be seen as open water / flooded vegetation by Dynamic World or
+                                            #       Sentinel-2 MNDWI at least once in the flooding period (removes rain-wetted black soil)
+STALE_DAYS      = 20                        # v4.0: optical evidence older than this is "stale" – a stage cannot be called satellite-confirmed
+CROPGRIDS_DIR   = f'{DRIVE_DIR}/cropgrids'
+CROPGRIDS_URLS  = ['https://geodata.ucdavis.edu/geodata/crops/cropgrids/CROPGRIDSv1.07_{c}.nc']   # per-crop files (UC Davis mirror)
+CROPGRIDS_ZIP   = 'https://ndownloader.figshare.com/files/44950942'   # fallback: official figshare v1.08 zip (807 MB, all crops)
+STRICT_FILL     = False                     # v4.0: crop-mix priors are optional evidence; True = stop if none could be loaded
 # Official reference areas used ONLY to validate (never to set) satellite estimates. Add rows as figures are published.
 REFERENCE_AREAS = [
     dict(scope='Tamil Nadu (state)', state='Tamil Nadu', district=None, crop='Rice', what='2026-27 paddy area target, all seasons', ha=2_000_000, kind='upper_bound',
@@ -64,7 +82,8 @@ REFERENCE_AREAS = [
          date='2026-11-14', source='newkerala.com, 14-Nov-2026 – also reports crops "planted about a month ago"'),
 ]
 FIELD_OBS_CSV    = f'{INPUT_DIR}/field_observations.csv'  # OPTIONAL ground truth: tehsil_lgd,crop,stage,observation_date,planting_date
-MODEL_VERSION   = 'CropIntel-v3.3'
+MODEL_VERSION   = 'CropIntel-v4.9'
+MIN_EXTRACT_COVERAGE = 0.95                 # v4.2: stop before writing if crop maps / trends are missing for > 5 % of cropland tehsils
 RUN_DATE        = os.environ.get('RUN_DATE') or None   # set once per workflow run so all jobs share the same date
 
 
@@ -78,6 +97,26 @@ key_info = json.loads(os.environ['EE_KEY_JSON'])
 ee.Initialize(ee.ServiceAccountCredentials(key_info['client_email'], key_data=json.dumps(key_info)),
               project=EE_PROJECT or key_info.get('project_id'))
 print('✅ Earth Engine connected as', key_info['client_email'])
+# v4.7: Earth Engine "429 Too Many Requests / concurrency limit" (restricted mode, many parallel shards) is a WAIT signal, not an
+#       error. Every Earth Engine value request (getInfo → ee.data.computeValue) now waits and retries with jittered back-off for up
+#       to EE_429_MAX_MIN minutes instead of crashing the shard (shards 17 and 19 of RUN 2026-11-25 died in their first minute).
+import random as _rnd
+EE_429_MAX_MIN = float(os.environ.get('EE_429_MAX_MIN', '45') or 45)
+_ee_compute_value = ee.data.computeValue
+def _compute_value_patient(*a, **k):
+    t0_, wait_ = time.time(), 20.0
+    while True:
+        try:
+            return _ee_compute_value(*a, **k)
+        except Exception as e_:
+            m_ = str(e_).lower()
+            if not any(s_ in m_ for s_ in ('too many requests', 'concurrency limit', '429', 'rate limit')) \
+                    or (time.time() - t0_) / 60 > EE_429_MAX_MIN:
+                raise
+            s_ = wait_ * (0.75 + 0.5 * _rnd.random())
+            print(f'   ⏳ Earth Engine busy (concurrency limit) – waiting {s_:.0f} s', flush=True)
+            time.sleep(s_); wait_ = min(wait_ * 2, 300)
+ee.data.computeValue = _compute_value_patient
 
 def can_edit(client, sid):
     """Real write test: re-saves the Sheet's own title (no visible change)."""
@@ -94,7 +133,9 @@ if not EXTRACT_ONLY:
     SHEET_ID = _m.group(1) if _m else SHEET_ID.strip()
     assert SHEET_ID, 'Secret CROP_SHEET_ID is empty'
     _sk = json.loads(os.environ.get('SHEETS_KEY_JSON') or os.environ['EE_KEY_JSON'])
-    gc, SHEETS_USER = gspread.authorize(Credentials.from_service_account_info(_sk, scopes=SCOPES)), _sk['client_email']
+    from gspread.http_client import BackOffHTTPClient     # retries 'quota exceeded' (429) with exponential back-off
+    gc = gspread.authorize(Credentials.from_service_account_info(_sk, scopes=SCOPES), http_client=BackOffHTTPClient)
+    SHEETS_USER = _sk['client_email']
     _ok, _info = can_edit(gc, SHEET_ID)
     if not _ok:
         raise SystemExit(f'⛔ {SHEETS_USER} cannot edit the Sheet ({_info}). Open the Sheet → Share → add this e-mail as Editor.')
@@ -265,6 +306,12 @@ REFS = {
     'IMD_HEAVY': 'IMD rainfall intensity terminology: heavy rainfall ≥ 64.5 mm/day',
     'WORLDCEREAL': 'ESA WorldCereal 2021 10 m (Earth Engine ESA/WorldCereal/2021/MODELS/v100) – historical map, 2021 season',
     'WORLDCOVER': 'ESA WorldCover v200 (2021) 10 m',
+    'CROPGRIDS': 'CROPGRIDS v1.07/1.08 – Tang F.H.M. et al. (2024) Scientific Data 11:413, doi:10.1038/s41597-024-03247-7; 173 crops, '
+                 'harvested area circa 2020 at 0.05°, CC BY 4.0 (modelled from FAOSTAT 2020 + sub-national statistics + 27 gridded datasets)',
+    'INDIA_CAL': 'Broad all-India sowing windows of the kharif / rabi / summer seasons (DES Agricultural Statistics at a Glance, crop calendar of '
+                 'major crops; ICAR package of practices). Used ONLY when no TNAU or GGCMI window exists for the tehsil',
+    'MACHINERY': 'TNAU Agritech Portal – Agricultural Engineering (farm machinery by crop & operation), agritech.tnau.ac.in; '
+                 'ICAR-CIAE Bhopal crop-wise mechanisation packages',
     'SPAM': 'IFPRI SPAM 2020 V2r2 harvested area, 5-arcmin (~10 km) modelled crop allocation, doi:10.7910/DVN/SWPENT',
     'ERA5': 'ECMWF ERA5-Land daily aggregates (ECMWF/ERA5_LAND/DAILY_AGGR), 11.1 km, reanalysis',
     'CHIRPS': 'UCSB-CHG CHIRPS daily rainfall, ~5.5 km',
@@ -296,6 +343,7 @@ ASSUMPTION_GREENUP_LAG = (7, 25)   # days between planting and satellite-detecta
 ASSUMPTION_RICE_LONG_MAX = 160     # TNAU gives ">145/>150 d" for long-duration rice without an upper bound.
 ASSUMPTION_RICE_ESTAB = 10         # days of post-transplanting establishment (recovery) before active tillering – disclosed assumption.
 ASSUMPTION_PUDDLE_TO_TRANSPLANT = (0, 7)   # days from the start of puddling flood (seen by S1) to transplanting – disclosed assumption.
+ASSUMPTION_RICE_GREENUP_LAG = (10, 35)     # days from transplanting to a sustained optical green-up of paddy pixels – disclosed assumption.
 
 STAGE_BUCKETS = ['Land Prep', 'Sowing', 'Germination', 'Vegetative', 'Flowering', 'Grain Fill/Maturity', 'Harvest']
 PHASES = {'pre': 'bare / pre-green-up', 'rising': 'green-up / canopy development', 'peak': 'canopy peak',
@@ -410,8 +458,91 @@ TN_WINDOWS = {
     'Black gram': [('Adipattam', (6, 8)), ('Puratasipattam', (9, 11)), ('Rice fallow (Cauvery delta)', (1, 2))],
     'Green gram': [('Adipattam', (6, 7)), ('Rice fallow (Cauvery delta)', (1, 2))],
 }
+# v3.5 all-India fallback sowing windows (month numbers) – REFS['INDIA_CAL']; broad national windows, lowest calendar weight
+INDIA_WINDOWS = {
+    'Maize': [('India kharif', (6, 7)), ('India rabi', (10, 11)), ('India spring', (1, 2))],
+    'Groundnut': [('India kharif', (6, 7)), ('India rabi / summer', (11, 1))],
+    'Cotton': [('India irrigated (north)', (4, 5)), ('India rainfed (central / south)', (6, 7))],
+    'Black gram': [('India kharif', (6, 7)), ('India rabi', (10, 11))],
+    'Green gram': [('India kharif', (6, 7)), ('India summer', (3, 4))],
+    'Sugarcane': [('India spring planting', (2, 3)), ('India adsali', (7, 8)), ('India autumn planting', (10, 10))],
+    'Wheat': [('India rabi', (11, 12))],
+    'Rapeseed & Mustard': [('India rabi', (10, 11))],
+    'Chickpea': [('India rabi', (10, 11))],
+}
 MACHINERY_BY_BUCKET = {'Land Prep': 'Tillage', 'Sowing': 'Seeding / transplanting', 'Germination': 'None',
                        'Vegetative': 'Spraying', 'Flowering': 'Spraying', 'Grain Fill/Maturity': 'None', 'Harvest': 'Harvesting'}
+# v4.0 operation → machinery engine (crop family × stage bucket of the NEXT stage). Equipment classes as listed by the TNAU Agritech
+# Portal (Agricultural Engineering – farm machinery) and ICAR-CIAE crop-wise mechanisation packages; '' = no machine operation.
+CROP_FAMILY = {'RICE': 'rice', 'RICE_RECENT': 'rice', 'RICE_HARVESTED': 'rice', 'Maize': 'maize', 'Wheat': 'wheat',
+               'Groundnut': 'groundnut', 'Cotton': 'cotton', 'Black gram': 'pulses', 'Green gram': 'pulses', 'Chickpea': 'pulses',
+               'Rapeseed & Mustard': 'mustard', 'Sugarcane': 'sugarcane'}
+MACHINERY = {
+    ('rice', 'Land Prep'): ('Land preparation – puddling', 'Tractor / power tiller with cage wheel + rotavator or puddler'),
+    ('rice', 'Sowing'): ('Transplanting', 'Paddy transplanter (walk-behind or riding) with mat nursery; drum seeder for wet direct seeding'),
+    ('rice', 'Germination'): ('Gap filling / water management', ''),
+    ('rice', 'Vegetative'): ('Weed control + top dressing', 'Cono-weeder / rotary weeder; knapsack or power sprayer if herbicide used'),
+    ('rice', 'Flowering'): ('Crop protection (pests / diseases at booting–heading)', 'Knapsack / power sprayer or drone sprayer'),
+    ('rice', 'Grain Fill/Maturity'): ('Drain field before harvest', ''),
+    ('rice', 'Harvest'): ('Harvesting + threshing', 'Track-type combine harvester (wet fields) or reaper + paddy thresher'),
+    ('maize', 'Land Prep'): ('Land preparation', 'Disc / mouldboard plough + cultivator or rotavator; ridger for ridges & furrows'),
+    ('maize', 'Sowing'): ('Sowing', 'Seed drill / pneumatic maize planter'),
+    ('maize', 'Germination'): ('Gap filling', ''),
+    ('maize', 'Vegetative'): ('Weeding / earthing up', 'Power weeder or tractor-drawn intercultivator; sprayer (fall armyworm)'),
+    ('maize', 'Flowering'): ('Crop protection', 'Knapsack / power sprayer'),
+    ('maize', 'Grain Fill/Maturity'): ('Monitoring', ''),
+    ('maize', 'Harvest'): ('Harvesting + shelling', 'Maize combine / cob picker, then maize sheller'),
+    ('wheat', 'Land Prep'): ('Land preparation', 'Plough + cultivator / rotavator (or none for zero-till)'),
+    ('wheat', 'Sowing'): ('Sowing', 'Seed-cum-fertilizer drill / zero-till drill / happy seeder'),
+    ('wheat', 'Germination'): ('First irrigation (CRI)', ''),
+    ('wheat', 'Vegetative'): ('Weed control', 'Boom / knapsack sprayer'),
+    ('wheat', 'Flowering'): ('Crop protection', 'Knapsack / power sprayer'),
+    ('wheat', 'Grain Fill/Maturity'): ('Monitoring', ''),
+    ('wheat', 'Harvest'): ('Harvesting + threshing', 'Combine harvester or reaper-binder + thresher'),
+    ('groundnut', 'Land Prep'): ('Land preparation', 'Plough + cultivator / rotavator; bed former'),
+    ('groundnut', 'Sowing'): ('Sowing', 'Groundnut seed drill / planter'),
+    ('groundnut', 'Germination'): ('Gap filling', ''),
+    ('groundnut', 'Vegetative'): ('Weeding', 'Power weeder / intercultivator'),
+    ('groundnut', 'Flowering'): ('Gypsum application at pegging, earthing up; crop protection', 'Intercultivator; knapsack sprayer'),
+    ('groundnut', 'Grain Fill/Maturity'): ('Monitoring', ''),
+    ('groundnut', 'Harvest'): ('Lifting + stripping + threshing', 'Groundnut digger / lifter, pod stripper, groundnut thresher'),
+    ('cotton', 'Land Prep'): ('Land preparation', 'Plough + cultivator; ridger'),
+    ('cotton', 'Sowing'): ('Sowing', 'Planter / seed drill (dibbling common)'),
+    ('cotton', 'Germination'): ('Gap filling / thinning', ''),
+    ('cotton', 'Vegetative'): ('Weeding + crop protection', 'Power weeder / intercultivator; sprayer'),
+    ('cotton', 'Flowering'): ('Crop protection (bollworms, sucking pests)', 'Knapsack / power sprayer'),
+    ('cotton', 'Grain Fill/Maturity'): ('Crop protection', 'Knapsack / power sprayer'),
+    ('cotton', 'Harvest'): ('Picking', 'Manual picking (machine pickers not common in Tamil Nadu); stalk shredder after picking'),
+    ('pulses', 'Land Prep'): ('Land preparation', 'Cultivator / rotavator'),
+    ('pulses', 'Sowing'): ('Sowing', 'Seed drill (rice-fallow pulses: broadcast in standing rice)'),
+    ('pulses', 'Germination'): ('Gap filling', ''),
+    ('pulses', 'Vegetative'): ('Weeding', 'Power weeder / intercultivator'),
+    ('pulses', 'Flowering'): ('Crop protection / foliar spray', 'Knapsack sprayer'),
+    ('pulses', 'Grain Fill/Maturity'): ('Monitoring', ''),
+    ('pulses', 'Harvest'): ('Harvesting + threshing', 'Manual / reaper, multi-crop thresher'),
+    ('mustard', 'Land Prep'): ('Land preparation', 'Cultivator / rotavator'),
+    ('mustard', 'Sowing'): ('Sowing', 'Seed drill'),
+    ('mustard', 'Germination'): ('Thinning', ''),
+    ('mustard', 'Vegetative'): ('Weeding / irrigation', 'Intercultivator'),
+    ('mustard', 'Flowering'): ('Crop protection (aphids)', 'Knapsack sprayer'),
+    ('mustard', 'Grain Fill/Maturity'): ('Monitoring', ''),
+    ('mustard', 'Harvest'): ('Harvesting + threshing', 'Reaper / manual, multi-crop thresher'),
+    ('sugarcane', 'Land Prep'): ('Land preparation', 'Deep tillage (chisel / disc plough) + ridger / furrower'),
+    ('sugarcane', 'Sowing'): ('Planting', 'Sugarcane sett-cutter planter or single-bud chip transplanting'),
+    ('sugarcane', 'Germination'): ('Gap filling', ''),
+    ('sugarcane', 'Vegetative'): ('Earthing up, trash management', 'Power weeder / intercultivator; tractor earthing-up unit'),
+    ('sugarcane', 'Grain Fill/Maturity'): ('Monitoring / maturity testing', ''),
+    ('sugarcane', 'Harvest'): ('Harvesting', 'Sugarcane harvester (chopper) or manual cutting; trash shredder for ratoon'),
+}
+REFS_MACHINERY = 'MACHINERY'
+
+def machinery_for(model, bucket):
+    fam = CROP_FAMILY.get(model)
+    if not fam or not bucket:
+        return 'None', '', ''
+    op, eq = MACHINERY.get((fam, bucket), ('', ''))
+    cat = MACHINERY_BY_BUCKET.get(bucket, 'None') if eq else 'None'
+    return cat, op, eq
 
 def month_window_dates(months, ref):
     """Most recent occurrence (start, end) of a sowing-month window at or before ref (+30 d look-ahead)."""
@@ -452,7 +583,10 @@ WC_MAIZE  = WC_MZ_R if SEASON == 'Rabi' else WC_MZ_K
 def _mask_s2(img):
     scl = img.select('SCL')
     good = scl.eq(4).Or(scl.eq(5)).Or(scl.eq(6)).Or(scl.eq(7))
-    return img.select(S2_BANDS).updateMask(good).divide(10000).toFloat()
+    # v4.0 FIX: keep the acquisition time – without copyProperties every masked image lost 'system:time_start', so the
+    #           "last clear S2" date fell back to 0 ms = 1970-01-01 in every row of v3.x
+    return ee.Image(img.select(S2_BANDS).updateMask(good).divide(10000).toFloat()
+                    .copyProperties(img, ['system:time_start', 'system:index', 'CLOUDY_PIXEL_PERCENTAGE', 'SPACECRAFT_NAME']))
 
 def s2_collection(start, end, region):
     return (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterBounds(region)
@@ -475,14 +609,22 @@ def s2_composite(start, end, region, bands, suffix):
     valid = idx.select(bands[0]).mask().gt(0).toFloat().rename('valid').updateMask(CROPLAND)
     return ee.Image.cat([idx, valid]).rename([f'{b}_{suffix}' for b in bands] + [f'valid_{suffix}'])
 
-def s1_collection(start, end, region, pols=('VV', 'VH')):
+def s1_collection(start, end, region, pols=('VV', 'VH'), single_pass=False):
     col = (ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(region).filterDate(str(start), str(end))
            .filter(ee.Filter.eq('instrumentMode', 'IW')))
     for p in pols:
         col = col.filter(ee.Filter.listContains('transmitterReceiverPolarisation', p))
-    return col.select(list(pols))
+    if single_pass:      # v4.0: backscatter curves use ONE orbit direction (asc/desc geometry differs by 1-2 dB) – the pass with more scenes
+        asc = col.filter(ee.Filter.eq('orbitProperties_pass', 'ASCENDING'))
+        des = col.filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+        col = ee.ImageCollection(ee.Algorithms.If(asc.size().gte(des.size()), asc, des))
+    col = col.select(list(pols))
+    if S1_SPECKLE_PX:    # v4.0: 3×3 focal median speckle filter (dB), acquisition time kept
+        col = col.map(lambda i: ee.Image(i.focalMedian(S1_SPECKLE_PX, 'square', 'pixels').rename(list(pols))
+                                         .copyProperties(i, ['system:time_start', 'orbitProperties_pass'])))
+    return col
 
-def rice_layers(region):
+def rice_layers(region, vh_th=None, vv_th=None, drop_db=None, rise_db=None, core_only=False, water_check=None):
     """v3.1 paddy rule, per pixel, Sentinel-1 VV+VH, CURRENT SEASON ONLY:
     1) flooded acquisition = VH < RICE_VH_FLOOD_DB AND VV < RICE_VV_FLOOD_DB, on/after RICE_FLOOD_START;
     2) planting = START of the LATEST flooding episode (first flooded acquisition after the last non-flooded one). Standing water
@@ -491,53 +633,98 @@ def rice_layers(region):
     4) established rice = max VH ≥ 14 d after the flood ≥ flood VH + RICE_VH_RISE_DB (canopy growth);
        recent = flooded within RICE_RECENT_DAYS, drop passed, rise not yet seen (puddled / just transplanted → Probable only).
     Permanent water (JRC occurrence > 50 %) and non-cropland (WorldCover) excluded."""
+    # v4.3: every returned layer is forced onto a 20 m grid, so the speckle filter (3×3 = 60 m), flood test, drop/rise tests and
+    #       the optical water check all run on field-size pixels. reduceRegions at SCALE_M then reads these 20 m results at
+    #       100 m spacing – an even systematic sample, so tehsil area fractions are not biased.
+    def _fs(im):
+        return im.reproject(crs='EPSG:4326', scale=RICE_SCALE_M) if RICE_SCALE_M else im
+    vh_th = RICE_VH_FLOOD_DB if vh_th is None else vh_th
+    vv_th = RICE_VV_FLOOD_DB if vv_th is None else vv_th
+    drop_db = RICE_VH_DROP_DB if drop_db is None else drop_db
+    rise_db = RICE_VH_RISE_DB if rise_db is None else rise_db
     t0 = ee.Date(str(S1_START))
     fs, fe = (RICE_FLOOD_START - S1_START).days, (TODAY - S1_START).days
     def prep(i):
         t = ee.Image.constant(i.date().difference(t0, 'day')).toFloat().rename('t')
-        return ee.Image.cat([i.select('VV').toFloat(), i.select('VH').toFloat(), t])
+        # v4.4: compute only on WorldCover cropland – every paddy layer is AND-ed with CROPLAND anyway, so this changes no
+        #       result but skips forests, towns and water in the 20 m work (Earth Engine Community-tier quota, RUN-20261124-200405)
+        return ee.Image.cat([i.select('VV').toFloat(), i.select('VH').toFloat(), t]).updateMask(CROPLAND)
     empty = ee.Image.constant([0, 0, 0]).rename(['VV', 'VH', 't']).toFloat().updateMask(ee.Image.constant(0))
     col = s1_collection(S1_START, TODAY + dt.timedelta(days=1), region, ('VV', 'VH')).map(prep).merge(ee.ImageCollection([empty]))
     def flooded(i):
-        return i.updateMask(i.select('VH').lt(RICE_VH_FLOOD_DB).And(i.select('VV').lt(RICE_VV_FLOOD_DB)).And(i.select('t').gte(fs)))
+        return i.updateMask(i.select('VH').lt(vh_th).And(i.select('VV').lt(vv_th)).And(i.select('t').gte(fs)))
     fl = col.map(flooded)
     t_last = fl.select('t').max()
-    t_dry = (col.map(lambda i: i.updateMask(i.select('VH').gte(RICE_VH_FLOOD_DB).Or(i.select('VV').gte(RICE_VV_FLOOD_DB))
+    t_dry = (col.map(lambda i: i.updateMask(i.select('VH').gte(vh_th).Or(i.select('VV').gte(vv_th))
                                        .And(i.select('t').lt(t_last)))).select('t').max().unmask(-1))
     ep = fl.map(lambda i: i.updateMask(i.select('t').gt(t_dry)))
     ft, fvh = ep.select('t').min(), ep.select('VH').min()
     prior_max = col.map(lambda i: i.updateMask(i.select('t').lt(ft.subtract(5)).And(i.select('t').gte(ft.subtract(45))))).select('VH').max()
     rise = col.map(lambda i: i.updateMask(i.select('t').gte(ft.add(14)))).select('VH').max().subtract(fvh)
-    base = prior_max.subtract(fvh).gte(RICE_VH_DROP_DB).And(CROPLAND).And(WATER.Not())
-    est_all = base.And(rise.gte(RICE_VH_RISE_DB)).unmask(0)
-    recent = base.And(ft.gte(fe - RICE_RECENT_DAYS)).And(rise.lt(RICE_VH_RISE_DB).unmask(1)).unmask(0).And(est_all.Not())
+    base = prior_max.subtract(fvh).gte(drop_db).And(CROPLAND).And(WATER.Not())
+    water_check = RICE_WATER_CHECK if water_check is None else water_check
+    if water_check:
+        # v4.0 independent optical check: a paddy pixel must ALSO be seen as open water / flooded vegetation at least once in the
+        # flooding period – Dynamic World (water or flooded-vegetation probability ≥ 0.3) OR Sentinel-2 MNDWI ≥ 0. Rain-wetted
+        # black (vertisol) soil darkens radar like puddling but is rarely seen as open water optically (Tuticorin / Virudhunagar
+        # false paddy in v3.5). Cloud-free evidence is required, so this can only REMOVE pixels, never add them.
+        # v4.2 fix (RUN-20261124-123259: "Expected a homogeneous image collection … band 'm': Float<-1, 1>"): normalizedDifference
+        # returns a range-typed float that cannot be merged with the plain-float placeholder image, which failed EVERY trend and
+        # crop-map batch. No merge any more: s2_collection already contains a masked placeholder, and Dynamic World uses If().
+        _dwc = (DW.filterBounds(region).filterDate(str(RICE_FLOOD_START), str(TODAY + dt.timedelta(days=1)))
+                .map(lambda i: i.select('water').add(i.select('flooded_vegetation')).toFloat().rename('w')))
+        dwp = ee.Image(ee.Algorithms.If(_dwc.size().gt(0), _dwc.max(), EMPTY_1('w')))
+        mndwi = (s2_collection(RICE_FLOOD_START, TODAY + dt.timedelta(days=1), region)
+                 .map(lambda i: i.normalizedDifference(['B3', 'B11']).rename('m')).max())
+        base = base.And(dwp.gte(0.3).Or(mndwi.gte(0.0)).unmask(0))
+    est_all = base.And(rise.gte(rise_db)).unmask(0)
+    if core_only:                                            # calibration: paddy this season (standing + harvested) + recently flooded
+        return _fs(est_all.Or(base.And(ft.gte(fe - RICE_RECENT_DAYS)).unmask(0)))
+    recent = base.And(ft.gte(fe - RICE_RECENT_DAYS)).And(rise.lt(rise_db).unmask(1)).unmask(0).And(est_all.Not())
+    # v4.0: flooded 'RICE_RECENT_DAYS'-75 d ago, drop test passed, but no canopy rise yet → reported separately as a CANDIDATE
+    #       (possible late-transplanted paddy under deep water, or waterlogging) – never counted as rice
+    pend = (base.And(ft.lt(fe - RICE_RECENT_DAYS)).And(ft.gte(fe - 75)).And(rise.lt(rise_db).unmask(1)).unmask(0)
+            .And(est_all.Not()).And(recent.Not()))
     # harvested this season: paddy cycle ≥ 80 d old AND max NDVI in the last 30 d below RICE_HARVEST_NDVI (cloud-masked → treated as standing)
     nd30 = (s2_collection(TODAY - dt.timedelta(days=30), TODAY + dt.timedelta(days=1), region)
             .map(lambda i: i.normalizedDifference(['B8', 'B4']).rename('NDVI')).max())
     harv = est_all.And(nd30.lt(RICE_HARVEST_NDVI)).And(ft.lte(fe - 80)).unmask(0)
     est = est_all.And(harv.Not())
     # v3.0 rule (lowest VH since SEASON_START−90 d < −18 dB, any later +3 dB) – computed ONLY for the before/after comparison
-    c30 = col.map(lambda i: i.updateMask(i.select('t').gte((V30_START - S1_START).days)).addBands(i.select('VH').multiply(-1).rename('neg')))
-    lo30, hi30 = c30.qualityMosaic('neg'), c30.qualityMosaic('VH')
-    v30 = (lo30.select('VH').lt(-18).And(hi30.select('VH').subtract(lo30.select('VH')).gte(3)).And(hi30.select('t').gt(lo30.select('t')))
+    if not RICE_CALIBRATE:                                    # v4.4: diagnostic only – skipped in weekly runs to save quota
+        v30 = EMPTY_1('v30')
+    else:
+      c30 = col.map(lambda i: i.updateMask(i.select('t').gte((V30_START - S1_START).days)).addBands(i.select('VH').multiply(-1).rename('neg')))
+      lo30, hi30 = c30.qualityMosaic('neg'), c30.qualityMosaic('VH')
+      v30 = (lo30.select('VH').lt(-18).And(hi30.select('VH').subtract(lo30.select('VH')).gte(3)).And(hi30.select('t').gt(lo30.select('t')))
            .And(CROPLAND).And(WATER.Not())).unmask(0)
     bins = [est.And(ft.gte(a)).And(ft.lt(b)).unmask(0) for a, b in RICE_BINS]
-    return dict(est=est, recent=recent, harv=harv, ft=ft.updateMask(est), ft_recent=ft.updateMask(recent), ft_harv=ft.updateMask(harv),
-                obs=col.select('VH').count().toFloat(), v30=v30, bins=bins)
+    return dict(est=_fs(est), recent=_fs(recent), harv=_fs(harv), pend=_fs(pend), ft=_fs(ft.updateMask(est)),
+                ft_recent=_fs(ft.updateMask(recent)), ft_harv=_fs(ft.updateMask(harv)),
+                obs=_fs(col.select('VH').count().toFloat()), v30=_fs(v30), bins=[_fs(b) for b in bins])
 
 IDX6 = ['NDVI', 'EVI', 'NDWI', 'NDRE', 'SAVI', 'BSI']
 
 def monthly_image_fn(months):
     return lambda region: ee.Image.cat([s2_composite(m, add_months(m, 1), region, IDX6, m.strftime('%Y%m')) for m in months])
 
-def trend_image(region):
+def trend_image(region, R=None):
     """14-day steps: NDVI for all cropland; NDVI + EVI on crop-specific pixels; Sentinel-1 VH (cloud-independent) on rice pixels."""
-    R = rice_layers(region)
+    R = R or rice_layers(region)
     rice = R['est']
     mz = WC_MAIZE.And(rice.Not()).And(R['recent'].Not())
     wcm = WC_WINTER.And(rice.Not()).And(R['recent'].Not()).And(mz.Not())
-    masks = {'': None, 'RICE': rice, 'MZ': mz, 'WC': wcm}
-    s1 = s1_collection(TREND_ENDS[0] - dt.timedelta(days=14), TODAY + dt.timedelta(days=1), region, ('VH',))
+    # v3.5 'OTH' = remaining ANNUAL cropland active this season (not paddy, maize map, winter-cereal map or perennially green):
+    #      the measured curve of the field crops that satellites cannot name (used only for a crop that dominates that area)
+    s2y = s2_collection(TODAY - dt.timedelta(days=365), TODAY + dt.timedelta(days=1), region).map(
+        lambda i: i.normalizedDifference(['B8', 'B4']).rename('NDVI'))
+    perennial = s2y.map(lambda i: i.gte(0.4)).mean().gte(0.85).And(s2y.count().gte(8)).unmask(0)
+    ndmax = (s2_collection(SEASON_START, TODAY + dt.timedelta(days=1), region)
+             .map(lambda i: i.normalizedDifference(['B8', 'B4']).rename('NDVI')).max())
+    oth = (ndmax.gte(0.35).unmask(0).And(CROPLAND).And(rice.Not()).And(R['recent'].Not()).And(R['harv'].Not())
+           .And(mz.Not()).And(wcm.Not()).And(perennial.Not()))
+    masks = {'': None, 'RICE': rice, 'MZ': mz, 'WC': wcm, 'OTH': oth}
+    s1 = s1_collection(TREND_ENDS[0] - dt.timedelta(days=14), TODAY + dt.timedelta(days=1), region, ('VH',), single_pass=True)
     bands = []
     for i, e in enumerate(TREND_ENDS):
         a, b = e - dt.timedelta(days=14), e + dt.timedelta(days=1)
@@ -554,9 +741,9 @@ def trend_image(region):
 
 DW = ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
 
-def maps_image(region):
+def maps_image(region, R=None):
     """Mutually exclusive crop masks (rice → recent rice → perennial → maize → winter-cereal map) + Dynamic World corroboration."""
-    R = rice_layers(region)
+    R = R or rice_layers(region)
     rice, recent = R['est'], R['recent']
     g_sum, v_sum = ee.Image(0), ee.Image(0)
     for k in range(1, 13):
@@ -579,9 +766,13 @@ def maps_image(region):
     dw_mode = dwc.mode()
     dw_crop = dw_mode.eq(4).Or(dw_mode.eq(3))               # 4 = crops, 3 = flooded vegetation
     cohorts = [b.toFloat().rename(f'rice_coh_{k:02d}') for k, b in enumerate(R['bins'])]
+    if RICE_CALIBRATE:
+        cohorts += [rice_layers(region, *cs, core_only=True).toFloat().rename(f'rice_cal_{k}') for k, cs in enumerate(RICE_CAL_SETS)]
+        cohorts += [rice_layers(region, *cs, core_only=True, water_check=False).toFloat().rename(f'rice_calnw_{k}')
+                    for k, cs in enumerate(RICE_CAL_SETS)]
     return ee.Image.cat([
         rice.toFloat().rename('rice_frac'), recent.toFloat().rename('rice_recent_frac'), R['v30'].toFloat().rename('rice_frac_v30'),
-        R['harv'].toFloat().rename('rice_harv_frac'), R['ft_harv'].rename('rice_harv_t'),
+        R['harv'].toFloat().rename('rice_harv_frac'), R['ft_harv'].rename('rice_harv_t'), R['pend'].toFloat().rename('rice_pend_frac'),
         R['ft'].rename('rice_flood_t'), R['ft_recent'].rename('rice_recent_t'), R['obs'].updateMask(rice).rename('rice_s1_obs'),
         rice.And(dw_crop).unmask(0).toFloat().rename('rice_dw_frac'), mz.And(dw_crop).unmask(0).toFloat().rename('mz_dw_frac'),
         WC_WINTER.toFloat().rename('wc_frac'), wcl.toFloat().rename('wc_active_frac'), WC_CONF.rename('wc_conf'),
@@ -589,6 +780,12 @@ def maps_image(region):
         per.toFloat().rename('per_frac'), active.toFloat().rename('active_frac'),
         dw_crop.And(CROPLAND).unmask(0).toFloat().rename('dw_crop_frac'), dwc.count().toFloat().updateMask(CROPLAND).rename('dw_obs'),
         noncrop_veg.toFloat().rename('noncrop_veg_frac'), water.toFloat().rename('water_frac')] + cohorts)
+
+def trend_maps_image(region):
+    """v4.9 quota fix: the 20 m paddy layers are computed ONCE per batch and shared by the trend and crop-map bands
+    (v4.8 sent two requests, each recomputing rice_layers). Band names and values are identical to trend_image + maps_image."""
+    R = rice_layers(region)
+    return ee.Image.cat([trend_image(region, R), maps_image(region, R)])
 
 ERA5D = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
 
@@ -617,7 +814,7 @@ def current_image(region):
     start, end = TODAY - dt.timedelta(days=30), TODAY + dt.timedelta(days=1)
     cur = s2_composite(start, end, region, ['NDVI', 'EVI', 'NDRE', 'NDMI', 'NDWI', 'BSI'], 'CUR')
     s2n = s2_collection(start, end, region).select('B4').count().toFloat().rename('s2_scenes').updateMask(CROPLAND)
-    s1c = s1_collection(start, end, region).merge(ee.ImageCollection(
+    s1c = s1_collection(start, end, region, single_pass=True).merge(ee.ImageCollection(
         [ee.Image.constant([0, 0]).rename(['VV', 'VH']).toFloat().updateMask(ee.Image.constant(0))]))
     s1 = s1c.map(lambda i: ee.Image(10).pow(i.divide(10)).copyProperties(i)).mean().log10().multiply(10).updateMask(CROPLAND)  # linear mean → dB
     s1n = s1c.select('VV').count().toFloat().rename('s1_scenes').updateMask(CROPLAND)
@@ -628,18 +825,10 @@ def current_image(region):
     s2_last = (s2_collection(start, end, region).map(lambda i: ee.Image.constant(ee.Date(ee.Algorithms.If(i.get('system:time_start'),
                i.get('system:time_start'), 0)).difference(d0, 'day')).toFloat().rename('s2_last_t').updateMask(i.select('B4').mask()))
                .max().updateMask(CROPLAND))
-    if CHIRPS_LAST:
-        r_end = CHIRPS_LAST + dt.timedelta(days=1)
-        rain = RAIN_COL.filterDate(str(SEASON_START), str(r_end)).sum().multiply(RAIN_MULT)
-        rain_ly = RAIN_COL.filterDate(str(add_years(SEASON_START, -1)), str(add_years(r_end, -1))).sum().multiply(RAIN_MULT)
-    else:
-        rain, rain_ly = EMPTY_1('precipitation'), EMPTY_1('precipitation')
-    lst = (ee.ImageCollection('MODIS/061/MOD11A2').filterDate(str(TODAY - dt.timedelta(days=32)), str(end))
-           .select('LST_Day_1km').map(lambda i: i.toFloat()).merge(ee.ImageCollection([EMPTY_1('LST_Day_1km')])).mean()
-           .multiply(0.02).subtract(273.15).rename('lst_c'))
+    # v4.9 quota fix: season rainfall (CHIRPS/ERA5) and MODIS LST were reduced here but never read – the sheet's weather
+    #      comes from weather_image (ERA5-Land). Removed; every band used downstream is unchanged.
     return ee.Image.cat([cur, s2n, s1.select('VV').rename('s1_VV'), s1.select('VH').rename('s1_VH'),
                          s1.select('VV').subtract(s1.select('VH')).rename('VV_VH'), s1n,
-                         rain.rename('rain_mm'), rain_ly.rename('rain_ly_mm'), lst,
                          CROPLAND.unmask(0).toFloat().rename('crop_share'), s1_last, s2_last])
 
 # ---- ERA5-Land weather: season rain vs last year AND vs 1991-2020 normal, 30-day air temperature + anomaly,
@@ -809,21 +998,104 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 def _cache_path(kind, codes):
     return f"{CACHE_DIR}/{kind}_{hashlib.md5(json.dumps(sorted(map(str, codes))).encode()).hexdigest()[:12]}.json"
 
-def reduce_batch(img, fc_b, scale=None):
-    out = img.reduceRegions(collection=fc_b, reducer=ee.Reducer.mean(), scale=scale or SCALE_M, tileScale=8)
+def obs_image(region):
+    """v4.0 actual acquisition dates. Per pixel: day offset (from TODAY-60) of the latest Sentinel-2 scene with a CLEAR (unmasked)
+    observation, and of the latest Sentinel-1 scene. Reduced per tehsil with max (= the latest acquisition date that saw any cropland
+    pixel – an actual scene date) and median (the typical latest clear date over the cropland)."""
+    start, end = TODAY - dt.timedelta(days=60), TODAY + dt.timedelta(days=1)
+    d0 = ee.Date(str(start))
+    def day(i, band, name):
+        return (ee.Image.constant(i.date().difference(d0, 'day').floor()).toFloat().rename(name).updateMask(i.select(band).mask()))
+    s2 = (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterBounds(region).filterDate(str(start), str(end))
+          .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 85)).map(_mask_s2).map(lambda i: day(i, 'B4', 's2_day'))
+          .merge(ee.ImageCollection([EMPTY_1('s2_day')])).max().updateMask(CROPLAND))
+    s1 = (s1_collection(start, end, region, ('VV',)).map(lambda i: day(i, 'VV', 's1_day'))
+          .merge(ee.ImageCollection([EMPTY_1('s1_day')])).max().updateMask(CROPLAND))
+    return ee.Image.cat([s2, s1])
+
+OBS_REDUCER = ee.Reducer.max().combine(ee.Reducer.median(), sharedInputs=True)
+
+def reduce_batch(img, fc_b, scale=None, reducer=None):
+    out = img.reduceRegions(collection=fc_b, reducer=reducer or ee.Reducer.mean(), scale=scale or SCALE_M, tileScale=16 if RICE_SCALE_M else 8)
     return [x['properties'] for x in out.map(lambda f: ee.Feature(None, f.toDictionary())).getInfo()['features']]
 
-def safe_reduce(kind, codes, img_fn, add_area=False, scale=None):
+# v4.4 time budget (minutes, 0 = none): once spent, no NEW Earth Engine work starts – cached batches still load. The job ends
+#      cleanly before GitHub's 6-hour kill, its cache is saved, and a re-run on the SAME day resumes where it stopped.
+#      The completeness gate then blocks publishing until every batch is done (never a partial Sheet).
+EXTRACT_BUDGET_MIN = float(os.environ.get('EXTRACT_BUDGET_MIN', '0') or 0)
+_T_START = time.time()
+BUDGET_HIT = False
+# v4.5 automatic resume: a shard that runs out of time leaves a flag (tagged with this workflow run) in its cache artifact.
+#      The build job then starts NO new Earth Engine work (it could not save it), the gate stops publishing, a RESUME_NEEDED
+#      marker is written and the workflow re-dispatches itself with the same RUN_DATE so every cached batch is reused.
+RUN_TAG = os.environ.get('GITHUB_RUN_ID', 'local')
+def _budget_flags():
+    try:
+        return [f_ for f_ in os.listdir(CACHE_DIR) if f_.startswith(f'_budget_hit_{RUN_TAG}_') and f_.endswith('.flag')]
+    except FileNotFoundError:
+        return []
+# v4.7: every shard that finishes its hand-off leaves _shard_done_<run>_<k>.flag. The build job (SHARD_TOTAL = number of shards)
+#       treats a MISSING done-flag like a time-budget stop: a crashed shard (e.g. Earth Engine 429 at start-up) → automatic resume.
+def _done_flags():
+    try:
+        return [f_ for f_ in os.listdir(CACHE_DIR) if f_.startswith(f'_shard_done_{RUN_TAG}_') and f_.endswith('.flag')]
+    except FileNotFoundError:
+        return []
+SHARD_TOTAL = int(os.environ.get('SHARD_TOTAL', '0') or 0)
+MISSING_SHARDS = max(0, SHARD_TOTAL - len(_done_flags())) if SHARD_TOTAL > 1 else 0
+if MISSING_SHARDS:
+    print(f'⚠️ {MISSING_SHARDS} of {SHARD_TOTAL} extraction shards did not finish (crashed or killed) – their batches are resumed automatically')
+SHARD_FLAGGED = bool(_budget_flags()) or bool(MISSING_SHARDS)
+CACHE_USED = set()                                    # v4.6: cache files this run used – the only files a shard hands to the build job
+# v4.8: a shard copies every cache file to work/shard_out the moment it is used/written, so a shard killed by a time limit still
+#       hands over every batch it finished (the workflow uploads work/shard_out even when the step fails)
+_SHARD_OUT = f'{WORK_DIR}/shard_out' if os.environ.get('EXTRACT_ONLY') == '1' else None
+def _use(p_):
+    CACHE_USED.add(p_)
+    if _SHARD_OUT:
+        import shutil
+        os.makedirs(_SHARD_OUT, exist_ok=True)
+        shutil.copy2(p_, _SHARD_OUT)
+
+# v4.6 name-based cache pruning (replaces the 20-day file-age rule, which would wipe last month's work before a monthly run):
+#   • files tagged with a run date (TM1_/CUR6_/OBS1_/WX_/current-month M_ …_YYYY-MM-DD) are kept only for that date
+#     (same-day resumes reuse them); • finished half-year composites (M_YYYYMM_YYYYMM, no date) are kept while inside the
+#     MONTHS_BACK window; • old resume flags of other workflow runs are removed.
+def prune_cache():
+    n_ = 0
+    for f_ in os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []:
+        d_ = re.search(r'_(\d{4}-\d{2}-\d{2})(?:_|\.json$)', f_)
+        m_ = re.match(r'M_(\d{6})_(\d{6})(?:_\d{4}-\d{2}-\d{2})?_[0-9a-f]{12}\.json$', f_)
+        old = ((d_ and d_.group(1) != str(TODAY)) or
+               (m_ and m_.group(2) < f'{MONTHS[0]:%Y%m}') or
+               (f_.startswith('_budget_hit_') and not f_.startswith(f'_budget_hit_{RUN_TAG}_')) or
+               (f_.startswith('_shard_done_') and not f_.startswith(f'_shard_done_{RUN_TAG}_')))
+        if old:
+            os.remove(os.path.join(CACHE_DIR, f_)); n_ += 1
+    if n_:
+        print(f'🧹 Cache: removed {n_} files from other run dates / outside the {MONTHS_BACK}-month window')
+prune_cache()
+
+def safe_reduce(kind, codes, img_fn, add_area=False, scale=None, reducer=None):
+    global BUDGET_HIT
     p = _cache_path(kind, codes)
     if os.path.exists(p):
+        _use(p)
         return json.load(open(p))
+    if SHARD_FLAGGED or (EXTRACT_BUDGET_MIN and (time.time() - _T_START) / 60 > EXTRACT_BUDGET_MIN):
+        if not BUDGET_HIT:
+            print('⏱️ ' + ('An extraction shard ran out of time – no new Earth Engine work in this job' if SHARD_FLAGGED else
+                  f'Time budget of {EXTRACT_BUDGET_MIN:.0f} min used – remaining batches skipped') +
+                  '; the workflow resumes automatically from the saved cache (same run date)')
+        BUDGET_HIT = True
+        return []
     def run(cs, depth=0):
         for attempt in range(4):
             try:
                 fc_b = fc_for(cs)
                 if add_area:
                     fc_b = fc_b.map(lambda f: f.set('area_ha', f.geometry().area(100).divide(1e4)))
-                return reduce_batch(img_fn(fc_b), fc_b, scale)
+                return reduce_batch(img_fn(fc_b), fc_b, scale, reducer)
             except ee.EEException as e:
                 msg = str(e).lower()
                 if any(s in msg for s in ['memory', 'timed out', 'too large', 'limit exceeded']) and len(cs) > 3 and depth < 6:
@@ -836,42 +1108,90 @@ def safe_reduce(kind, codes, img_fn, add_area=False, scale=None):
     res = run(list(codes))
     if len(res) >= len(codes):
         json.dump(res, open(p, 'w'))
+        _use(p)
     return res
 
 SAT_MONTHLY, SAT_TREND, SAT_CUR, SAT_MAPS, SAT_WX = {}, {}, {}, {}, {}
+RICE_SIG = hashlib.md5(json.dumps([RICE_VH_FLOOD_DB, RICE_VV_FLOOD_DB, RICE_VH_DROP_DB, RICE_VH_RISE_DB, RICE_FLOOD_LEAD_DAYS,
+                                   RICE_RECENT_DAYS, RICE_HARVEST_NDVI, RICE_CALIBRATE, RICE_CAL_SETS, S1_SPECKLE_PX,
+                                   RICE_WATER_CHECK, RICE_SCALE_M, 'v4.3']).encode()).hexdigest()[:8]
 GEO_AREA_HA = dict(zip(TEH.lgd, (gpd.GeoSeries(TEH.geometry, crs=4326).to_crs(6933).area / 1e4).round(1)))  # full-res, equal-area
 # GitHub: batches are built per state, so a shard job and the final job create identical batches (= identical cache files)
 SHARD_COUNT, SHARD_INDEX = int(os.environ.get('SHARD_COUNT', '1')), int(os.environ.get('SHARD_INDEX', '0'))
 _by_state = TEH.groupby('state', sort=True).lgd.apply(list)
-_scope = list(_by_state.index)
+_batches = [codes_[i:i + BATCH_SIZE] for st in _by_state.index for codes_ in [_by_state[st]] for i in range(0, len(codes_), BATCH_SIZE)]
 if SHARD_COUNT > 1:
-    _load, _own = [0] * SHARD_COUNT, {}
-    for st in sorted(_scope, key=lambda s_: (-len(_by_state[s_]), s_)):      # greedy, deterministic balancing by tehsil count
-        k_ = _load.index(min(_load)); _own[st] = k_; _load[k_] += len(_by_state[st])
-    _scope = [s_ for s_ in _scope if _own[s_] == SHARD_INDEX]
-    print(f'Shard {SHARD_INDEX + 1}/{SHARD_COUNT}: {len(_scope)} states, {sum(len(_by_state[s_]) for s_ in _scope)} tehsils → {_scope}')
-_batches = [codes_[i:i + BATCH_SIZE] for st in _scope for codes_ in [_by_state[st]] for i in range(0, len(codes_), BATCH_SIZE)]
-_mgroups = [MONTHS[i:i + 6] for i in range(0, len(MONTHS), 6)]
+    # v4.4: shards own BATCHES, not whole states – a one-state run (Tamil Nadu, 3 batches) used only shard 1 of 3 in
+    #       RUN-20261124-180212. Greedy, deterministic balancing by tehsil count; the build job (SHARD_COUNT = 1) still
+    #       creates the same batch list, so it finds every shard's cache files.
+    _load, _mine = [0] * SHARD_COUNT, []
+    for bi_, b_ in sorted(enumerate(_batches), key=lambda x: (-len(x[1]), x[0])):
+        k_ = _load.index(min(_load)); _load[k_] += len(b_)
+        if k_ == SHARD_INDEX:
+            _mine.append(bi_)
+    _batches = [_batches[i] for i in sorted(_mine)]
+    _st = sorted({s_ for s_ in _by_state.index for b_ in _batches if b_[0] in set(_by_state[s_])})
+    print(f'Shard {SHARD_INDEX + 1}/{SHARD_COUNT}: {len(_batches)} batches, {sum(map(len, _batches))} tehsils → {_st}')
+# v4.6: calendar half-years (Jan-Jun, Jul-Dec). The old rolling 6-month groups shifted every month, so no monthly composite was
+#       ever reused by the next month's run; with fixed half-years every finished half-year keeps its cache key.
+_mgroups = [list(g_) for _, g_ in __import__('itertools').groupby(MONTHS, key=lambda m_: (m_.year, (m_.month - 1) // 6))]
 _t0 = time.time()
 for bi, codes in enumerate(_batches, 1):
     for mg in _mgroups:
         kind = f"M_{mg[0]:%Y%m}_{mg[-1]:%Y%m}" + (f'_{TODAY}' if CUR_MONTH in mg else '')
         for pr in safe_reduce(kind, codes, monthly_image_fn(mg)):
             SAT_MONTHLY.setdefault(norm_code(pr.get(LGD_F)), {}).update(pr)
-    for pr in safe_reduce(f'TREND4_{TODAY}', codes, trend_image):
-        SAT_TREND[norm_code(pr.get(LGD_F))] = pr
-    for pr in safe_reduce(f'CUR4_{TODAY}', codes, current_image, add_area=True):
+    for pr in safe_reduce(f'TM1_{TODAY}_{RICE_SIG}', codes, trend_maps_image):     # v4.9: trend + maps in ONE request
+        SAT_TREND[norm_code(pr.get(LGD_F))] = dict(pr)
+        SAT_MAPS[norm_code(pr.get(LGD_F))] = dict(pr)
+    for pr in safe_reduce(f'CUR6_{TODAY}', codes, current_image, add_area=True):
         SAT_CUR[norm_code(pr.get(LGD_F))] = pr
-    for pr in safe_reduce(f'MAPS4_{TODAY}', codes, maps_image):
-        SAT_MAPS[norm_code(pr.get(LGD_F))] = pr
+    for pr in safe_reduce(f'OBS1_{TODAY}', codes, obs_image, reducer=OBS_REDUCER, scale=max(SCALE_M, 60)):
+        SAT_CUR.setdefault(norm_code(pr.get(LGD_F)), {}).update({k: v for k, v in pr.items() if k.startswith(('s2_day', 's1_day'))})
     for pr in safe_reduce(f'WX_{TODAY}', codes, weather_image, scale=11132):
         SAT_WX[norm_code(pr.get(LGD_F))] = pr
     el = time.time() - _t0
     print(f'Batch {bi}/{len(_batches)} | {el / 60:.1f} min | ETA {el / bi * (len(_batches) - bi) / 60:.1f} min')
 print(f'✅ Extraction done: monthly {len(SAT_MONTHLY)} · trend {len(SAT_TREND)} · current {len(SAT_CUR)} · maps {len(SAT_MAPS)} · weather {len(SAT_WX)}')
-if EXTRACT_ONLY:
-    print('Extraction-only shard finished – cache saved in', CACHE_DIR)
+if BUDGET_HIT and not SHARD_FLAGGED:                  # v4.5: tell the build job (via the cache artifact) that this shard stopped early
+    _fl = f"{CACHE_DIR}/_budget_hit_{RUN_TAG}_{os.environ.get('SHARD_INDEX', 'x')}.flag"
+    open(_fl, 'w').write(str(TODAY)); _use(_fl)
+if os.environ.get('SHARD_INDEX') is not None:         # v4.7: this shard reached its hand-off (did not crash)
+    _df = f"{CACHE_DIR}/_shard_done_{RUN_TAG}_{os.environ['SHARD_INDEX']}.flag"
+    open(_df, 'w').write(str(TODAY)); _use(_df)
+# ---- end of extraction hand-off ----
+if EXTRACT_ONLY:                                      # v4.6: hand only the files this shard used to the build job
+    import shutil
+    _out = f'{WORK_DIR}/shard_out'
+    os.makedirs(_out, exist_ok=True)
+    for p_ in CACHE_USED:
+        shutil.copy2(p_, _out)
+    print(f'Extraction-only shard finished – {len(CACHE_USED)} cache files handed to the build job')
     sys.exit(0)
+
+# v4.2 extraction completeness gate: a tehsil whose crop-map / trend reduction failed must NEVER be published as "fallow"
+# (RUN-20261124-130006 published all 291 Tamil Nadu tehsils as fallow because every TREND/MAPS batch had failed).
+_want = {c_ for b_ in _batches for c_ in b_}
+_crop_teh = {c_ for c_ in _want if (SAT_CUR.get(c_, {}).get('crop_share') or 0) > 0.001}     # tehsils that have cropland
+_ok = {
+    'monthly': {c_ for c_ in _want if c_ in SAT_MONTHLY},
+    'current': {c_ for c_ in _want if SAT_CUR.get(c_, {}).get('crop_share') is not None},
+    'maps':    {c_ for c_ in _crop_teh if SAT_MAPS.get(c_, {}).get('active_frac') is not None},
+    'trend':   {c_ for c_ in _crop_teh if any(SAT_TREND.get(c_, {}).get(f'NDVI_T{i:02d}') is not None for i in range(TREND_STEPS))},
+    'weather': {c_ for c_ in _want if c_ in SAT_WX},
+}
+_base = {'monthly': _want, 'current': _want, 'maps': _crop_teh, 'trend': _crop_teh, 'weather': _want}
+EXTRACT_COVERAGE = {k: len(v) / max(1, len(_base[k])) for k, v in _ok.items()}
+EXTRACT_GAPS = {k: sorted(_base[k] - v) for k, v in _ok.items()}
+print('📡 Extraction coverage: ' + ' · '.join(f'{k} {v:.0%}' for k, v in EXTRACT_COVERAGE.items()))
+_bad = [k for k in ('monthly', 'current', 'maps', 'trend') if EXTRACT_COVERAGE[k] < MIN_EXTRACT_COVERAGE]
+if _bad:
+    if BUDGET_HIT or MISSING_SHARDS:                                    # v4.5: incomplete because time ran out → ask the workflow to resume itself
+        open(os.environ.get('RESUME_MARKER', f'{WORK_DIR}/RESUME_NEEDED'), 'w').write(str(TODAY))
+        print('🔁 Extraction incomplete (time budget used or a shard did not finish) – RESUME_NEEDED written; nothing is published this time')
+    raise SystemExit(f'⛔ Earth Engine extraction incomplete for {_bad} (coverage below {MIN_EXTRACT_COVERAGE:.0%}; missing e.g. '
+                     f'{ {k: EXTRACT_GAPS[k][:5] for k in _bad} }). Nothing is written – see the "retry" / "gave up" lines above for '
+                     'the Earth Engine error, fix it and re-run (completed batches are cached).')
 
 
 # ===== CELL 7b: IFPRI SPAM 2020 crop mix (auto-download, cached in Drive) =====
@@ -924,8 +1244,10 @@ def _bbox():
 def spam_cells():
     """India grid cells: x, y + harvested area (ha) per SPAM crop code (all technologies)."""
     cache = f'{CACHE_DIR}/spam2020_india_cells.csv'
-    if os.path.exists(cache):
-        return pd.read_csv(cache)
+    for _c in (cache, f'{globals().get("INPUT_DIR", WORK_DIR)}/spam2020_india_cells.csv', f'{WORK_DIR}/spam2020_india_cells.csv'):
+        if os.path.exists(_c):
+            print('Using SPAM India cells file:', _c)
+            return pd.read_csv(_c)
     local = sorted(glob.glob(f'{INPUT_DIR}/*harvested_area*.zip') + glob.glob(f'{WORK_DIR}/*harvested_area*.zip'))
     local_csv = [f for f in local if 'csv' in f.lower()]
     if local_csv or local:
@@ -947,8 +1269,8 @@ def spam_cells():
         _download(pick[0], path)
     except requests.HTTPError as e:
         raise RuntimeError('Harvard Dataverse needs a guestbook form for this file. Download '
-                           f'"{pick[1]}" once in your browser from https://doi.org/10.7910/DVN/SWPENT and put it in '
-                           'Google Drive → MyDrive/crop_intel/ , then re-run this cell.') from e
+                           f'"{pick[1]}" once in your browser from https://doi.org/10.7910/DVN/SWPENT and commit it to the repo '
+                           'folder data/ (only if under 100 MB), then re-run.') from e
     if path.endswith('.zip'):
         zipfile.ZipFile(path).extractall(f'{WORK_DIR}/spam')
     return _spam_parse(cache)
@@ -1005,6 +1327,128 @@ if USE_SPAM:
         print('⚠️ SPAM not loaded – crops satellites cannot separate will show as "Other crops – not identified":', str(e)[:300])
 
 
+# ===== CELL 7b2: CROPGRIDS 2020 crop mix – automatic download, no form / login (v3.5) =====
+# 173 crops, harvested area circa 2020 at 0.05° (~5.6 km). Used ONLY to NAME crops that the satellite layers cannot separate,
+# and always labelled "Modelled (CROPGRIDS 2020)" – it is a statistical crop mix, not a current-season observation.
+import xarray as xr
+CG_CROPS = {  # CROPGRIDS file name → pipeline crop code (IFPRI SPAM codes where one exists)
+    'rice': 'rice', 'wheat': 'whea', 'maize': 'maiz', 'barley': 'barl', 'millet': 'mill', 'sorghum': 'sorg', 'potato': 'pota',
+    'sweetpotato': 'swpo', 'cassava': 'cass', 'yam': 'yams', 'bean': 'bean', 'chickpea': 'chic', 'cowpea': 'cowp', 'pigeonpea': 'pige',
+    'lentil': 'lent', 'pulsenes': 'opul', 'pea': 'peas', 'greenpea': 'peas', 'soybean': 'soyb', 'groundnut': 'grou', 'coconut': 'cnut',
+    'oilpalm': 'oilp', 'sunflower': 'sunf', 'rapeseed': 'rape', 'mustard': 'rape', 'sesame': 'sesa', 'castor': 'cast',
+    'safflower': 'saff', 'linseed': 'lins', 'sugarcane': 'sugc', 'cotton': 'cott', 'jute': 'jute', 'coffee': 'coff', 'tea': 'teas',
+    'tobacco': 'toba', 'banana': 'bana', 'plantain': 'plnt', 'mango': 'mang', 'cashew': 'cash', 'areca': 'arec', 'rubber': 'rubb',
+    'pepper': 'pepp', 'ginger': 'ging', 'spicenes': 'spic', 'chilleetc': 'chil', 'onion': 'onio', 'garlic': 'garl', 'tomato': 'toma',
+    'eggplant': 'brin', 'okra': 'okra', 'cauliflower': 'caul', 'cabbage': 'cabb', 'vegetablenes': 'vege', 'cucumberetc': 'vege',
+    'pumpkinetc': 'vege', 'orange': 'citr', 'lemonlime': 'citr', 'citrusnes': 'citr', 'grape': 'grap', 'papaya': 'papa',
+    'pineapple': 'pine', 'tropicalnes': 'trof', 'fruitnes': 'trof'}
+SPAM_NAMES.update({'mill': 'Millets (bajra / ragi / small millets)', 'peas': 'Peas', 'cast': 'Castor', 'saff': 'Safflower',
+    'lins': 'Linseed', 'jute': 'Jute', 'coff': 'Coffee', 'mang': 'Mango', 'cash': 'Cashew', 'arec': 'Arecanut', 'rubb': 'Rubber',
+    'pepp': 'Black pepper', 'ging': 'Ginger', 'spic': 'Spices (turmeric, coriander, cumin …)', 'chil': 'Chillies', 'onio': 'Onion',
+    'garl': 'Garlic', 'toma': 'Tomato', 'brin': 'Brinjal', 'okra': 'Okra (bhindi)', 'caul': 'Cauliflower', 'cabb': 'Cabbage',
+    'citr': 'Citrus', 'grap': 'Grapes', 'papa': 'Papaya', 'pine': 'Pineapple'})
+SPAM_SEASON['Rabi'] |= {'peas', 'saff', 'lins', 'garl', 'caul', 'cabb'}
+SPAM_SEASON['Kharif'] |= {'mill', 'cast', 'jute'}
+SPAM_SEASON['Both'] |= {'chil', 'onio', 'toma', 'brin', 'okra'}
+SPAM_SEASON['Annual'] |= {'coff', 'mang', 'cash', 'arec', 'rubb', 'pepp', 'ging', 'spic', 'citr', 'grap', 'papa', 'pine'}
+MIX_SRC, MIX_NAME, MIX_REF = 'Modelled (IFPRI SPAM 2020)', 'IFPRI SPAM 2020', 'SPAM'
+
+def _cg_file(c):
+    pth = f'{CROPGRIDS_DIR}/{c}.nc'
+    if os.path.exists(pth) and os.path.getsize(pth) > 10_000:
+        return pth
+    for u in CROPGRIDS_URLS:
+        for attempt in range(3):
+            try:
+                rq = requests.get(u.format(c=c), timeout=300, headers={'User-Agent': 'CropIntel/3.5 (+https://github.com/tafecs1/crop-intelligence)'})
+                if rq.status_code == 200 and rq.content[:4] in (b'\x89HDF', b'CDF\x01', b'CDF\x02'):
+                    open(pth, 'wb').write(rq.content)
+                    return pth
+            except Exception:
+                pass
+            time.sleep(5 * (attempt + 1))
+    return None
+
+def _cg_zip_fallback(missing):
+    """Official figshare zip (807 MB) – used only if the per-crop mirror failed; extracts just the missing crops."""
+    zp = f'{CROPGRIDS_DIR}/CROPGRIDS_NC_maps.zip'
+    if not os.path.exists(zp):
+        with requests.get(CROPGRIDS_ZIP, stream=True, timeout=1800, headers={'User-Agent': 'CropIntel/3.5'}) as r:
+            r.raise_for_status()
+            with open(zp, 'wb') as fh:
+                for chunk in r.iter_content(1 << 22):
+                    fh.write(chunk)
+    with zipfile.ZipFile(zp) as z:
+        for nm in z.namelist():
+            m = re.search(r'CROPGRIDSv[\d.]+_([a-z]+)\.nc$', nm)
+            if m and m.group(1) in missing:
+                open(f'{CROPGRIDS_DIR}/{m.group(1)}.nc', 'wb').write(z.read(nm))
+    os.remove(zp)
+
+def cropgrids_cells():
+    cache = f'{CROPGRIDS_DIR}/cropgrids_india_cells.csv'
+    if os.path.exists(cache):
+        return pd.read_csv(cache)
+    os.makedirs(CROPGRIDS_DIR, exist_ok=True)
+    got = {c: _cg_file(c) for c in CG_CROPS}
+    missing = [c for c, p in got.items() if not p]
+    if missing:
+        print(f'   CROPGRIDS mirror missing {len(missing)} crops – trying the official figshare zip …')
+        try:
+            _cg_zip_fallback(set(missing))
+        except Exception as e:
+            print('   figshare fallback failed:', str(e)[:200])
+        got = {c: (f'{CROPGRIDS_DIR}/{c}.nc' if os.path.exists(f'{CROPGRIDS_DIR}/{c}.nc') else None) for c in CG_CROPS}
+    ok = {c: p for c, p in got.items() if p}
+    assert ok.get('rice') and ok.get('wheat'), 'CROPGRIDS core files (rice, wheat) could not be downloaded'
+    grid, acc = None, {}
+    for c, p in ok.items():
+        with xr.open_dataset(p) as d:
+            v = 'harvarea' if 'harvarea' in d.data_vars else next(k for k in d.data_vars if 'harv' in k.lower())
+            la = next(k for k in d.coords if k.lower().startswith('lat'))
+            lo = next(k for k in d.coords if k.lower().startswith('lon'))
+            lat, lon = d[la].values, d[lo].values
+            iy, ix = np.where((lat >= 6) & (lat <= 38))[0], np.where((lon >= 68) & (lon <= 98))[0]
+            a = np.asarray(d[v].isel({la: iy, lo: ix}).squeeze().values, dtype=float)
+            if a.shape != (len(iy), len(ix)):
+                a = a.T
+            if grid is None:
+                grid = (lat[iy], lon[ix])
+        a[~np.isfinite(a) | (a < 0)] = 0
+        code = CG_CROPS[c]
+        acc[code] = acc[code] + a if code in acc else a
+    tot = sum(acc.values())
+    rr, cc = np.nonzero(tot > 0)
+    df = pd.DataFrame({'x': np.round(grid[1][cc], 4), 'y': np.round(grid[0][rr], 4), **{k: v[rr, cc] for k, v in acc.items()}})
+    df.to_csv(cache, index=False)
+    for p_ in ok.values():                      # the India table is all the pipeline needs – drop the global files
+        os.remove(p_)
+    print(f'CROPGRIDS India cells cached: {len(df):,} cells, {len(ok)} crop files')
+    return df
+
+if USE_CROPGRIDS and not SPAM_TEH:
+    try:
+        cells = cropgrids_cells()
+        x0, y0, x1, y1 = _bbox()
+        cells = cells[(cells.x >= x0) & (cells.x <= x1) & (cells.y >= y0) & (cells.y <= y1)].reset_index(drop=True)
+        _pts = gpd.GeoDataFrame({'cid': cells.index}, geometry=gpd.points_from_xy(cells.x, cells.y), crs=4326)
+        _j = gpd.sjoin(_pts, TEH_GDF, how='inner', predicate='within')
+        cells['lgd'] = cells.index.map(dict(zip(_j.cid, _j.lgd)))
+        codes = [c for c in cells.columns if c not in ('x', 'y', 'lgd')]
+        for lgd, row in cells.dropna(subset=['lgd']).groupby('lgd')[codes].sum().iterrows():
+            SPAM_TEH[lgd] = {c: float(v) for c, v in row.items() if v > 0}
+        MIX_SRC, MIX_NAME, MIX_REF = 'Modelled (CROPGRIDS 2020)', 'CROPGRIDS 2020', 'CROPGRIDS'
+        SPAM_INFO = 'CROPGRIDS 2020 harvested area (0.05° grid, modelled from FAOSTAT 2020 + sub-national statistics)'
+        _ri = sum(m.get('rice', 0) for m in SPAM_TEH.values()); _wh = sum(m.get('whea', 0) for m in SPAM_TEH.values())
+        print(f'✅ CROPGRIDS crop mix for {len(SPAM_TEH)} of {len(TEH)} tehsils (others use their district mix) | '
+              f'run-area totals: rice {_ri:,.0f} ha, wheat {_wh:,.0f} ha (all seasons, c. 2020)')
+    except Exception as e:
+        print('⚠️ CROPGRIDS not loaded:', str(e)[:300])
+if STRICT_FILL and not SPAM_TEH and globals().get('APY') is None:
+    raise RuntimeError('No crop-mix source loaded (CROPGRIDS download failed, no SPAM / APY file). Stopping instead of writing '
+                       'placeholder crop names – re-run the workflow; set STRICT_FILL = False to publish anyway.')
+
+
 # ===== CELL 7c: GGCMI Phase 3 crop calendar – all-India sowing windows & durations (auto-download, cached in Drive) =====
 # Static multi-year average planting / maturity day per 0.5° cell, irrigated (ir) and rainfed (rf). Used as CALENDAR EVIDENCE only
 # (like TNAU in Tamil Nadu): it never proves that a crop is present, and it is labelled in every row that uses it.
@@ -1018,8 +1462,17 @@ try:
         for sysn in ('ir', 'rf'):
             fn = f'{code}_{sysn}_ggcmi_crop_calendar_phase3_v1.01.nc4'
             pth = f'{GGCMI_DIR}/{fn}'
+            if not os.path.exists(pth) and os.path.exists(f'{INPUT_DIR}/ggcmi/{fn}'):
+                pth = f'{INPUT_DIR}/ggcmi/{fn}'                       # files committed to the repo (data/ggcmi/)
             if not os.path.exists(pth):
-                rq = requests.get(GGCMI_URL.format(f=fn), timeout=180, headers={'User-Agent': 'Mozilla/5.0'})
+                for url in (f'https://zenodo.org/api/records/5062513/files/{fn}/content', GGCMI_URL.format(f=fn)):
+                    for attempt in range(3):
+                        rq = requests.get(url, timeout=180, headers={'User-Agent': 'CropIntel/3.3 (+https://github.com/tafecs1/crop-intelligence)'})
+                        if rq.status_code == 200:
+                            break
+                        time.sleep(5 * (attempt + 1))
+                    if rq.status_code == 200:
+                        break
                 rq.raise_for_status()
                 open(pth, 'wb').write(rq.content)
             with xr.open_dataset(pth) as dsx:
@@ -1054,7 +1507,10 @@ def sow_windows(model, state, lgd, ref):
     """Sowing windows: TNAU (Tamil Nadu, finer) else GGCMI (all India). Returns [(label, (start, end), duration or None)]."""
     if norm_state(state) == 'TAMIL NADU' and model in TN_WINDOWS:
         return [(f'TNAU {nm}', month_window_dates(mo, ref), None) for nm, mo in TN_WINDOWS[model]]
-    return [(w['label'], w['win'], w['dur']) for w in gg_windows(lgd, model, ref)]
+    out = [(w['label'], w['win'], w['dur']) for w in gg_windows(lgd, model, ref)]
+    if not out and model in INDIA_WINDOWS:        # v3.5: broad national window only when TNAU / GGCMI have nothing for this tehsil
+        out = [(f'{nm} (broad national window)', month_window_dates(mo, ref), None) for nm, mo in INDIA_WINDOWS[model]]
+    return out
 
 
 # ===== CELL 8: Monthly index series + Govt district crop areas =====
@@ -1154,7 +1610,8 @@ def crossings(dates, vals, ref_amp=None, min_amp=0.12):
     peaked = pk < len(vs) - 1 and rise >= 0.8 * ref and vs[-1] < vs[pk] - min_amp / 6
     out = {'peak': pts[pk][0] if peaked else None, 'amp': ref, 'min': mn, 'peaked': peaked}
     for key, f in (('c10', .1), ('c30', .3), ('c80r', .8)):
-        out[key] = next((pts[i][0] for i in range(start + 1, pk + 1) if vs[i] >= mn + f * ref), None)
+        # v3.4: a crossing counts only if the curve then STAYS above the level up to the peak (noise blips in a flat baseline ignored)
+        out[key] = next((pts[i][0] for i in range(start + 1, pk + 1) if all(v >= mn + f * ref for v in vs[i:pk + 1])), None)
     for key, f in (('c80f', .8), ('c20f', .2)):
         out[key] = next((pts[i][0] for i in range(pk + 1, len(pts)) if vs[i] <= mn + f * ref), None) if peaked else None
     return out
@@ -1305,7 +1762,36 @@ def history_windows(lgd, season):
 print('✅ Phenology engine ready')
 
 
-# ===== CELL 10: Tab 1 – Crop_Intelligence_Current (57 cols)  +  Tab 8 – Ideal_Crop_Window (52 cols) =====
+# ===== CELL 10: Tab 1 – Crop_Intelligence_Current (57 + 13 cols)  +  Tab 8 – Ideal_Crop_Window (52 + 4 cols) =====
+# ---- v4.0 crop phenology database: ONE table built from the sourced stage models used by the engine (no new, unsourced crops)
+BOTANICAL = {'RICE': 'Oryza sativa', 'Maize': 'Zea mays', 'Groundnut': 'Arachis hypogaea', 'Cotton': 'Gossypium spp.',
+             'Black gram': 'Vigna mungo', 'Green gram': 'Vigna radiata', 'Sugarcane': 'Saccharum officinarum',
+             'Wheat': 'Triticum aestivum', 'Rapeseed & Mustard': 'Brassica juncea / B. napus', 'Chickpea': 'Cicer arietinum'}
+def _pheno_rows():
+    rows = []
+    _rt = rice_stage_table(RICE_MODEL_DB_F) if 'RICE_MODEL_DB_F' in globals() else rice_stage_table(110)
+    tables = [('RICE', 'Rice (paddy)', 'Cereals', 'Annual (transplanted)', [(n, (d, d), bk, al) for n, d, bk, al in _rt],
+               'TNAU_RICE_SEASONS / RICE_PHASES / RICE_MILK_DOUGH (field duration F = 110 d shown; the engine scales by TNAU duration class)')]
+    tables += [(m, m, d['group'], 'Perennial (ratoon)' if m == 'Sugarcane' else 'Annual', d['stages'], d['ref']) for m, d in CROP_MODELS.items()]
+    for cid, name, grp, ctype, tab, ref in tables:
+        for k, (stg, st, bk, allowed) in enumerate(tab):
+            lo, hi = (st if isinstance(st, tuple) else (st, st))
+            rows.append(dict(crop_id=cid, crop_name=name, crop_group=grp, botanical_name=BOTANICAL.get(cid, ''), crop_type=ctype,
+                growth_stage_code=f"{cid.upper().replace(' ', '')[:6]}-S{k + 1:02d}", growth_stage_name=stg, stage_order=k + 1,
+                stage_bucket=bk, stage_start_days_min=lo, stage_start_days_max=hi,
+                day_reference='days after transplanting' if cid == 'RICE' else 'days after sowing / planting',
+                relevant_satellite_signals='S2 NDVI/EVI curve' + (' + S1 VH' if cid == 'RICE' else ''),
+                expected_vegetation_pattern=', '.join(PHASES[a_] for a_ in sorted(allowed)),
+                local_season='TNAU calendar (Tamil Nadu); GGCMI / national windows elsewhere', irrigation_type='as per calendar source',
+                applicable_agroclimatic_zone='Tamil Nadu (TNAU) – other states use GGCMI windows with the same durations',
+                source_reference=REFS.get(ref.split(' ')[0], ref), source_confidence='Published agronomic duration – not locally validated'))
+    for name in ['Coconut', 'Banana', 'Mango', 'Tea', 'Rubber', 'Pearl millet', 'Finger millet', 'Sorghum', 'Red gram (pigeonpea)']:
+        rows.append(dict(crop_id=name, crop_name=name, growth_stage_name='NOT SUPPORTED – no sourced stage model in this version',
+                         source_confidence='Unsupported – stage always reported as unresolved'))
+    return pd.DataFrame(rows)
+PHENO_DB = _pheno_rows()
+print(f'🌱 Crop phenology DB: {PHENO_DB.crop_id.nunique()} crops ({(PHENO_DB.stage_order.notna()).sum()} stage rows)')
+
 T1_HEADER = ['State', 'State LGD Code', 'District', 'District LGD Code', 'Tehsil', 'Tehsil LGD Code', 'Boundary Unit',
     'Crop', 'Crop Season', 'Crop Presence Status', 'Crop Identification Method', 'Crop Identification Confidence',
     'Estimated Crop Area Ha', 'Cropland Area Ha (WorldCover)', 'District Crop Area Ha (Govt/ISRO)', 'Crop Area Evidence',
@@ -1317,16 +1803,26 @@ T1_HEADER = ['State', 'State LGD Code', 'District', 'District LGD Code', 'Tehsil
     'NDVI Trend (14-day steps, oldest to latest)',
     'Rainfall mm', 'Rainfall Observation Period', 'Temperature',
     'Valid S2 Pixel Share', 'S2 Scenes / S1 Scenes', 'Field Verification Status', 'Geography Validation', 'Evidence Classification',
-    'QC Flags', 'Overall Confidence Score', 'Model Version', 'Source', 'Processing Date', 'Run ID']
+    'QC Flags', 'Overall Confidence Score', 'Model Version', 'Source', 'Processing Date', 'Run ID',
+    # v4.0 appended (the first 57 columns are unchanged so existing dashboards keep working)
+    'Crop Stage Start Estimate', 'Crop Stage End Estimate', 'Latest S2 Acquisition Date', 'Latest S1 Acquisition Date',
+    'Latest Usable Observation Date', 'Days Since Observation', 'Satellite Freshness', 'Stage Estimation Method',
+    'Stage Verification Status', 'Alternative Stage Candidates', 'Stage Unresolved Reason / Next Action', 'Alternative Crop Candidates',
+    'Crop Area Basis']
+AREA_BASIS = {'Perennial crops': 'Physical area of perennially green cropland (12 months) – not a seasonal sown area',
+              'Unidentified': 'Active cropland this season not attributed to a crop (physical area)',
+              'Candidate': 'Flooded cropland this season, crop not confirmed (physical area)',
+              '—': 'Not applicable'}
 T8_HEADER = ['State', 'State LGD Code', 'District', 'District LGD Code', 'Tehsil', 'Tehsil LGD Code', 'Crop', 'Crop Season',
     'Final Crop Stage (current)', 'Ideal Window Source', 'Ideal Window Confidence', 'Ideal Sowing Window', 'Ideal Harvest Window',
     'Ideal Crop Duration Days', 'Actual Sowing Date (this season)', 'Sowing Deviation Days (+ late / − early)',
     'Overall Timing Status (Early / On Time / Late)', 'Expected Harvest Date (adjusted)', 'Days to Harvest', 'Next Stage',
     'Next Stage Ideal Start', 'Machinery Need – Next Stage (Tillage / Seeding / Spraying / Harvesting / None)']
+T8_TAIL = ['Next Stage Operation', 'Machinery Recommendation (crop & operation)', 'Machinery Basis', 'Sowing Reference Basis']
 for st in STAGE_BUCKETS:
     T8_HEADER += [f'{st} – Ideal Start', f'{st} – Ideal End', f'{st} – Actual Start', f'{st} – Deviation Days']
-T8_HEADER += ['QC Flags', 'Run ID']
-assert len(T1_HEADER) == 57 and len(T8_HEADER) == 52, (len(T1_HEADER), len(T8_HEADER))
+T8_HEADER += ['QC Flags', 'Run ID'] + T8_TAIL
+assert len(T1_HEADER) == 57 + 13 and len(T8_HEADER) == 52 + 4, (len(T1_HEADER), len(T8_HEADER))
 
 ds = lambda d: d.isoformat() if isinstance(d, dt.date) else ''
 wtxt = lambda a, b: f'{a:%d-%b-%Y} to {b:%d-%b-%Y}' if (a and b) else NA
@@ -1355,6 +1851,24 @@ def model_for(name):
         return 'RICE'
     return None
 
+def mix_for(r):
+    """Crop mix (ha by crop code) for this tehsil: its own CROPGRIDS/SPAM cells, else district mix × cropland share,
+    else state mix × cropland share (tehsils smaller than one 5.6 km grid cell)."""
+    m = SPAM_TEH.get(r.lgd)
+    if m:
+        return m
+    cl = CL_HA.get(r.lgd, 0)
+    for key, mixes, cls in ((r.gkey, DIST_SPAM, DIST_CL), (STATE_OF.get(r.lgd), STATE_SPAM, STATE_CL)):
+        if mixes.get(key):
+            fac = cl / (cls.get(key) or cl or 1)
+            return {k: v * fac for k, v in mixes[key].items()}
+    return {}
+
+def mix_how(r):
+    if SPAM_TEH.get(r.lgd):
+        return f'{MIX_NAME} cells inside the tehsil'
+    return f'{MIX_NAME} ' + ('district' if DIST_SPAM.get(r.gkey) else 'state') + ' mix × tehsil cropland share'
+
 def crops_v3(r, geo_ha, cl_ha, mp, cur_share):
     """Crop rows with the 7 presence labels. Area totals are kept within active cropland (overlap prevention)."""
     out = []
@@ -1376,13 +1890,13 @@ def crops_v3(r, geo_ha, cl_ha, mp, cur_share):
             ev=f'{rice_ha:,.0f} ha of current-season Sentinel-1 paddy pixels (flood → canopy growth)'))
     harv_ha = (f('rice_harv_frac') or 0) * geo_ha
     if harv_ha >= 1:
-        out.append(dict(crop='Rice (paddy)', group='Cereals', model='RICE_HARVESTED', trend=None, area=harv_ha,
-            src='Satellite (current season)', presence='High-confidence satellite identification',
+        out.append(dict(crop='Rice (paddy) – harvested this season', group='Cereals', model='RICE_HARVESTED', trend=None, area=harv_ha,
+            src='Satellite (current season)', presence='Detected – current-season satellite evidence',
             method=rule + f'; ≥ {RICE_VH_RISE_DB:.0f} dB VH rise (crop grew), cycle ≥ 80 d old, and max Sentinel-2 NDVI in the last 30 d '
                    f'< {RICE_HARVEST_NDVI} → HARVESTED this season (the field may now be fallow or sown to the next crop)',
             alts='Crop failure / lodging (verify)', ev=f'{harv_ha:,.0f} ha of this season\'s paddy pixels now harvested'))
     if recent_ha >= 1:
-        out.append(dict(crop='Rice (paddy)', group='Cereals', model='RICE_RECENT', trend=None, area=recent_ha,
+        out.append(dict(crop='Rice (paddy) – newly transplanted', group='Cereals', model='RICE_RECENT', trend=None, area=recent_ha,
             src='Satellite (current season)', presence='Probable crop identification',
             method=rule + f'; flooded within the last {RICE_RECENT_DAYS} d, canopy growth NOT yet observed → puddled / newly transplanted '
                    'field (or rain-flooded fallow – cannot yet be excluded)',
@@ -1396,9 +1910,14 @@ def crops_v3(r, geo_ha, cl_ha, mp, cur_share):
     wc_note = ''
     wc_share = (f('wc_frac') or 0) * geo_ha / cl_ha if cl_ha else 0
     wc_spam = (SPAM_TEH.get(r.lgd) or {}).get('whea', 0) + (SPAM_TEH.get(r.lgd) or {}).get('barl', 0)
+    _mix_tot = sum((SPAM_TEH.get(r.lgd) or {}).values())
+    _st_mix = STATE_SPAM.get(STATE_OF.get(r.lgd), {})
+    _st_wc = (_st_mix.get('whea', 0) + _st_mix.get('barl', 0)) / (sum(_st_mix.values()) or 1)
     wc_why = ('Govt APY reports wheat/barley in the district' if wc_govt > 0 else
-              f'SPAM 2020 shows {wc_spam:,.0f} ha wheat/barley' if wc_spam > 0 else
-              f'2021 winter-cereal map covers {wc_share:.0%} of tehsil cropland (≥ {WC_MIN_SHARE:.0%} rule)' if wc_share >= WC_MIN_SHARE else None)
+              f'{MIX_NAME} shows {wc_spam:,.0f} ha wheat/barley' if (wc_spam >= max(100, 0.05 * _mix_tot) and _st_wc >= 0.01) else None)
+    if wc_why is None and wc_spam > 0 and _st_wc < 0.01:
+        wc_note = (f'; {MIX_NAME} lists {wc_spam:,.0f} ha wheat/barley here, but wheat/barley is < 1 % of the state crop mix – '
+                   'treated as a statistical artefact (no wheat row)')
     if wc_ha >= 1 and wc_why and SEASON == 'Rabi':
         out.append(dict(crop='Wheat (winter cereal – wheat/barley not separable by map)', group='Cereals', model='Wheat', trend='WC', area=wc_ha,
             src='Historical map (2021) + current activity', presence='Probable crop identification',
@@ -1408,65 +1927,65 @@ def crops_v3(r, geo_ha, cl_ha, mp, cur_share):
     elif wc_ha >= 1:
         wc_note = (f'; includes {wc_ha:,.0f} ha that the 2021 WorldCereal map labels winter cereals – NOT reported as wheat/barley: '
                    'no current-season or Govt evidence (old map ≠ current crop)')
-    if per_ha >= 1:
-        mix = SPAM_TEH.get(r.lgd) or {}
-        perennial_alts = sorted([(SPAM_NAMES.get(k, k), v) for k, v in mix.items() if k in SPAM_SEASON['Annual']], key=lambda x: -x[1])[:5]
-        out.append(dict(crop='Perennial / long-duration crops (not separable)', group='Perennial crops', model=None, trend=None, area=per_ha,
-            src='Satellite (12-month greenness)', presence='Crop group identified, exact crop unknown',
-            method='Cropland green (NDVI ≥ 0.4) in ≥ 85 % of clear months over 12 months; sugarcane cannot be separated from banana, '
-                   'coconut, orchards or fodder with this evidence',
-            alts=', '.join(f'{n} (SPAM {v:,.0f} ha)' for n, v in perennial_alts) or 'Sugarcane, banana, coconut, orchards, fodder',
-            ev=f'{per_ha:,.0f} ha of perennially green cropland pixels'))
-    identified = sum(c['area'] for c in out)
-    room = max(0.0, active_ha - identified)
-    gl = gl_all
-    extra = []
+    pend_ha = (f('rice_pend_frac') or 0) * geo_ha
+    if pend_ha >= 1:
+        out.append(dict(crop='Possible paddy – flooded, no canopy rise yet', group='Candidate', model=None, trend=None, area=pend_ha,
+            src='Satellite (current season)', presence='Candidate – flooded, no canopy rise yet',
+            method=rule + f'; flooded {RICE_RECENT_DAYS}-75 d ago but the ≥ {RICE_VH_RISE_DB:.0f} dB canopy rise is not yet observed → '
+                   'possible late-transplanted paddy under deep water OR rain-waterlogged field; NOT counted as rice',
+            alts='Late samba / thaladi paddy, waterlogged fallow, tank-bed cultivation',
+            ev=f'{pend_ha:,.0f} ha of flooded cropland pixels without canopy growth (current-season radar)'))
+    mix = mix_for(r)
+    if per_ha >= 1:      # v4.0 explicit ambiguity: satellites prove "perennially green", not which perennial crop
+        p_alts = sorted([(SPAM_NAMES.get(k, k), v) for k, v in mix.items() if k in SPAM_SEASON['Annual']], key=lambda x: -x[1])
+        p_tot = sum(v for _, v in p_alts) or 1
+        out.append(dict(crop='Perennial / plantation crops (type not separable)', group='Perennial crops', model=None, trend=None,
+            area=per_ha, src='Satellite (12-month greenness)', presence='Crop group identified, exact crop unknown', perennial=True,
+            method='Cropland green (NDVI ≥ 0.4) in ≥ 85 % of clear months over 12 months. Sentinel-2/1 cannot separate coconut, '
+                   'sugarcane, banana, mango, rubber or other orchards with this evidence, so no single crop is named',
+            alts=('Prior candidates – ' + MIX_NAME + ' (NOT current evidence): ' +
+                  ', '.join(f'{n} {v / p_tot:.0%}' for n, v in p_alts[:6] if v / p_tot >= 0.03)) if p_alts else
+                 'Coconut, sugarcane, banana, mango, orchards, fodder',
+            ev=f'{per_ha:,.0f} ha of perennially green cropland pixels (physical area)'))
+    identified = sum(c['area'] for c in out if c['group'] not in ('Candidate',))
+    # v4.0: crop statistics / CROPGRIDS are PRIORS – they never create a crop row; they are listed as candidates on the
+    #       unidentified-cropland row (≥ 100 ha and ≥ 3 % of the tehsil's seasonal mix only)
+    cands, cand_src = [], ''
+    gl = [g for g in gl_all if sat_group(g['crop']) not in ('RICE', 'MZ', 'WC', 'SC')]
     if gl:
         dcl = DIST_CL.get(r.gkey) or cl_ha
-        for g in gl:
-            grp = sat_group(g['crop'])
-            if grp in ('RICE', 'MZ', 'WC', 'SC'):
-                continue
-            extra.append(dict(crop=g['crop'], group='Govt-reported crop', model=model_for(g['crop']), trend=None,
-                area=g['area'] * cl_ha / dcl, src='Govt district statistics (apportioned)', presence='Probable crop identification',
-                method=f"DES district APY (avg {g['years']}) apportioned by cropland share; not a current-season observation",
-                alts='—', ev=f"District {g['crop']} {g['area']:,.0f} ha × tehsil cropland share", darea=g['area']))
+        cands = [(g['crop'], g['area'] * cl_ha / dcl) for g in gl]
+        cand_src = 'Govt district APY statistics (apportioned by cropland share)'
     else:
-        mix, how = SPAM_TEH.get(r.lgd), 'SPAM cells inside the tehsil'
-        if not mix and DIST_SPAM.get(r.gkey):
-            fac = cl_ha / (DIST_CL.get(r.gkey) or cl_ha)
-            mix, how = {k: v * fac for k, v in DIST_SPAM[r.gkey].items()}, 'district SPAM × tehsil cropland share'
-        for code, a in (mix or {}).items():
-            name = SPAM_NAMES.get(code, f'SPAM crop {code.upper()}')
-            if code in SPAM_SEASON['Annual'] or sat_group(name) in ('RICE', 'MZ', 'WC'):
-                continue
-            if not (code in SPAM_SEASON['Both'] or code in SPAM_SEASON.get(SEASON, set())):
-                continue
-            extra.append(dict(crop=name, group='Modelled crop mix', model=SPAM_TO_MODEL.get(code), trend=None, area=a,
-                src='Modelled (IFPRI SPAM 2020)', presence='Probable crop identification',
-                method="IFPRI SPAM 2020 modelled crop mix (~10 km, from crop statistics c. 2019-21); season by crop type; "
-                       "NOT a current-season observation", alts='Other crops of the same season',
-                ev=f'{a:,.0f} ha SPAM harvested area ({how})' + ('; all-season total' if code in SPAM_SEASON['Both'] else '')))
-    tot = sum(c['area'] for c in extra)
-    for c in extra:
-        if tot > room:
-            c['area'] = c['area'] * room / tot if tot else 0
-            c['ev'] += ' – scaled to fit unexplained active cropland'
-    out += [c for c in extra if c['area'] >= 1]
-    unknown = active_ha - sum(c['area'] for c in out if c['group'] != 'Perennial crops' and c['model'] != 'RICE_RECENT') - per_ha
+        cands = [(SPAM_NAMES.get(k, k), v) for k, v in mix.items()
+                 if k not in SPAM_SEASON['Annual'] and sat_group(SPAM_NAMES.get(k, k)) not in ('RICE', 'MZ', 'WC')
+                 and (k in SPAM_SEASON['Both'] or k in SPAM_SEASON.get(SEASON, set()))]
+        cand_src = f'{MIX_NAME} ({mix_how(r)})'
+    c_tot = sum(v for _, v in cands) or 1
+    cands = sorted([(n, v) for n, v in cands if v >= 100 and v / c_tot >= 0.03], key=lambda x: -x[1])[:6]
+    # v4.0.1 (audit I-15): every satellite row is subtracted ONCE – v3.5 left newly transplanted paddy out of the subtraction, so the
+    # unidentified row double-counted it (sum of rows > active cropland in 92 tehsils). Floor at 0 = no double counting by construction.
+    unknown = max(0.0, active_ha - sum(c['area'] for c in out if c['group'] not in ('Perennial crops', 'Candidate')) - per_ha - pend_ha)
     if unknown >= 1:
-        out.append(dict(crop='Active cropland – crop unknown', group='Unidentified', model=None, trend=None, area=unknown,
-            src='Satellite (current season)', presence='Active cropland, crop unknown',
-            method='Cropland green this season (NDVI ≥ 0.35) not explained by identified crops' + (
-                '' if (GOVT_AREA or SPAM_TEH) else ' – no Govt APY file and SPAM not loaded, so non-rice field crops cannot be named'),
-            alts='Groundnut, pulses, millets, cotton, vegetables, maize …', ev=f'{unknown:,.0f} ha active cropland not attributed to any crop' + wc_note))
-    if not out:
-        out.append(dict(crop='—', group='—', model=None, trend=None, area=0.0, src='Satellite (current season)',
+        out.append(dict(crop='Active cropland – crop unknown', group='Unidentified', model=None, trend='OTH', area=unknown,
+            src='Satellite (current season)', presence='Active cropland, crop unknown', prior=cands, prior_src=cand_src,
+            method='Cropland green this season (NDVI ≥ 0.35) not explained by any crop with current-season crop-specific evidence',
+            alts=(f'Prior candidates – {cand_src}, NOT current evidence: ' + ', '.join(f'{n} {v / c_tot:.0%}' for n, v in cands))
+                 if cands else 'No crop-statistics prior available',
+            ev=f'{unknown:,.0f} ha active cropland not attributed to any crop' + wc_note))
+    if not out and f('active_frac') is None:          # v4.2: crop-map extraction missing ≠ fallow
+        out.append(dict(crop='Satellite crop layers missing – not assessed', group='—', model=None, trend=None, area=0.0,
+            src='Satellite (current season)', presence='Insufficient data',
+            method='Earth Engine crop-map / trend reduction returned no data for this tehsil – re-run extraction', alts='—', ev='—'))
+    elif not out:
+        out.append(dict(crop='Fallow – no active crop' if cur_share >= 0.2 else 'No clear observation this season', group='—',
+            model=None, trend=None, area=0.0, src='Satellite (current season)',
             presence='No active crop detected' if cur_share >= 0.2 else 'Insufficient data',
-            method='No cropland pixel was green this season' if cur_share >= 0.2 else 'Too few clear observations', alts='—', ev='—'))
+            method='No cropland pixel was green this season' if cur_share >= 0.2 else 'Too few clear Sentinel-2 observations this season',
+            alts='—', ev='—'))
     for c in out:
         c.setdefault('darea', None)
-    return out, dict(active=active_ha, identified=sum(c['area'] for c in out if c['group'] not in ('Unidentified', '—')))
+    return out, dict(active=active_ha, identified=sum(c['area'] for c in out if c['group'] not in ('Unidentified', '—', 'Candidate')))
 
 def dmed(key, src):
     out = {}
@@ -1480,16 +1999,126 @@ CL_HA = {lgd: (fnum(SAT_CUR.get(lgd, {}).get('crop_share')) or 0) * GEO_AREA_HA.
 DIST_CL, _GK = {}, dict(zip(TEH.lgd, TEH.gkey))
 for lgd, v in CL_HA.items():
     DIST_CL[_GK[lgd]] = DIST_CL.get(_GK[lgd], 0) + v
-DIST_SPAM = {}
+DIST_SPAM, STATE_SPAM, STATE_CL = {}, {}, {}
+for lgd, v in CL_HA.items():
+    STATE_CL[STATE_OF[lgd]] = STATE_CL.get(STATE_OF[lgd], 0) + v
 for lgd, mix in SPAM_TEH.items():
     k = _GK.get(lgd)
     if k is not None:
         for code, a in mix.items():
             DIST_SPAM.setdefault(k, {})[code] = DIST_SPAM.get(k, {}).get(code, 0) + a
+    for code, a in mix.items():
+        STATE_SPAM.setdefault(STATE_OF[lgd], {})[code] = STATE_SPAM.get(STATE_OF[lgd], {}).get(code, 0) + a
 _dup_names = TEH.groupby(['dkey', 'tehsil']).lgd.transform('count')
 DUP_NAME = dict(zip(TEH.lgd, _dup_names > 1))
 
-T1_ROWS, T8_ROWS, DOM, AREA_ROWS = [], [], {}, []
+# ---- v4.0 stage resolution vocabulary (Final Crop Stage is ALWAYS a crop-specific stage or one of these explicit statuses)
+U_IDENTITY  = 'Stage unresolved – crop identity not established'
+U_PERENNIAL = 'Stage unresolved – perennial crop type not separable (coconut / sugarcane / banana / orchards)'
+U_NOMODEL   = 'Stage unresolved – no sourced stage model for this crop'
+U_NOSOW     = 'Stage unresolved – sowing date not observed (only a recommended calendar window)'
+U_INSUFF    = 'Stage unresolved – insufficient crop-specific satellite observations'
+U_CONFLICT  = 'Stage unresolved – satellite evidence contradicts the expected stage'
+U_COHORTS   = 'Stage unresolved – transplanting dates spread over several cohorts'
+U_GATE      = 'Stage unresolved – rejected by quality checks'
+U_OLD       = 'Stage unresolved – planting date older than the crop duration (crop may be harvested)'
+UNRESOLVED  = (U_IDENTITY, U_PERENNIAL, U_NOMODEL, U_NOSOW, U_INSUFF, U_CONFLICT, U_COHORTS, U_GATE, U_OLD)
+STAGE_METHOD = {'field': 'Field-verified stage',
+                'satellite': 'Satellite-observed: crop-pixel S2/S1 phenology consistent with the crop-specific stage model',
+                'model': 'Model-inferred: OBSERVED planting date (Sentinel-1 / green-up) + published crop stage durations; '
+                         'curve could not confirm it',
+                'fallow': 'Satellite-observed: no cropland green this season',
+                'unresolved': 'Unresolved – see Stage Unresolved Reason'}
+NEXT_ACTION = {U_IDENTITY: 'Field / crop-cutting survey or DCS (AgriStack) crop record to name the crop',
+               U_PERENNIAL: 'Plantation inventory (Horticulture dept.) or field visit to separate the perennial crop',
+               U_NOMODEL: 'Add a sourced (TNAU / ICAR) stage table for this crop',
+               U_NOSOW: 'Wait for crop-specific green-up in the next composites, or record the sowing date in the field',
+               U_INSUFF: 'Re-run after the next clear Sentinel-2 composites, or field-verify the stage',
+               U_CONFLICT: 'Field-verify: the satellite curve and the duration model disagree',
+               U_COHORTS: 'Report stages per cohort (field sample) – one tehsil stage would be misleading',
+               U_GATE: 'See QC Flags for the rejecting check; field-verify',
+               U_OLD: 'Check whether the crop is harvested (field visit / next composites)'}
+
+def stage_index_at(table, dap):
+    """Index of the stage whose (mid) start day is the last one ≤ days-after-planting."""
+    cur = None
+    for k, t in enumerate(table):
+        st = t[1]
+        if dap >= ((st[0] + st[1]) / 2 if isinstance(st, tuple) else st):
+            cur = k
+    return 0 if cur is None else cur
+
+def _dap_inconsistent(table, final, dap):
+    names = [t[0] for t in table]
+    k0 = stage_index_at(table, dap)
+    ks = [names.index(p) for p in final.replace(' (transition)', '').split(' → ') if p in names]
+    return bool(ks) and any(abs(k - k0) > 1 for k in ks)
+
+def stage_bounds(table, k, S):
+    """Start / end date range of stage k for planting date S (start of k → start of k+1)."""
+    st = table[k][1]
+    a = S + dt.timedelta(days=int((st[0] + st[1]) / 2 if isinstance(st, tuple) else st))
+    if k + 1 < len(table):
+        sn = table[k + 1][1]
+        b = S + dt.timedelta(days=int((sn[0] + sn[1]) / 2 if isinstance(sn, tuple) else sn) - 1)
+    else:
+        b = None
+    return a, b
+
+def resolve_unconfirmed(c, model, table, S, s_observed, dur_hi, prefix, stage_note, reject, rice_conflict, cal_cands):
+    """v4.0 replacement of the v3.5 'Option A'. Returns (final, code, kind, conf, next stage, next window, why, unresolved reason).
+    A crop-specific stage is given ONLY from an OBSERVED planting date + the crop's own stage table; everything else is an
+    explicit unresolved status (no generic curve stages, no calendar-midpoint planting dates)."""
+    if c.get('presence') == 'No active crop detected':
+        return 'Fallow – no active crop', 'FALLOW', 'fallow', 50, '— (next sowing)', None, 'no cropland pixel green this season', ''
+    if c['group'] in ('Unidentified', 'Candidate', '—'):
+        return U_IDENTITY, 'UNRESOLVED-ID', 'unresolved', 0, '', None, 'crop not identified with current-season evidence', U_IDENTITY
+    if c.get('perennial'):
+        return U_PERENNIAL, 'UNRESOLVED-PER', 'unresolved', 0, '', None, 'perennial crop type not separable', U_PERENNIAL
+    if not table and model not in CROP_MODELS and model not in ('RICE', 'RICE_RECENT', 'RICE_HARVESTED'):
+        return U_NOMODEL, 'UNRESOLVED-MODEL', 'unresolved', 0, '', None, f"no sourced stage table for {c['crop']}", U_NOMODEL
+    if model == 'RICE' and not S:
+        return U_COHORTS, 'UNRESOLVED-COH', 'unresolved', 0, '', None, 'paddy transplanting cohorts too spread', U_COHORTS
+    if not S:
+        return U_INSUFF, 'UNRESOLVED-NOSOW', 'unresolved', 0, '', None, 'no planting date observed and no calendar window', U_INSUFF
+    if not s_observed:
+        return U_NOSOW, 'UNRESOLVED-NOSOW', 'unresolved', 0, '', None, 'planting date would be a calendar assumption', U_NOSOW
+    if reject:
+        return U_GATE, 'UNRESOLVED-QC', 'unresolved', 0, '', None, '; '.join(reject), U_GATE
+    if rice_conflict or 'contradict' in stage_note or 'outside every' in stage_note:
+        return U_CONFLICT, 'UNRESOLVED-CONFLICT', 'unresolved', 0, '', None, stage_note or 'radar / optical dates disagree', U_CONFLICT
+    dap = (TODAY - S).days
+    if dur_hi and dap > dur_hi + 15:
+        return U_OLD, 'UNRESOLVED-OLD', 'unresolved', 0, '', None, f'{dap} d since planting > crop duration {dur_hi} d', U_OLD
+    if not table:
+        return U_INSUFF, 'UNRESOLVED-INSUFF', 'unresolved', 0, '', None, stage_note or 'no stage table', U_INSUFF
+    if dap < 0:
+        return U_NOSOW, 'UNRESOLVED-FUTURE', 'unresolved', 0, '', None, 'planting date in the future', U_NOSOW
+    k = stage_index_at(table, dap)
+    nxt = table[k + 1][0] if k + 1 < len(table) else '— (crop cycle complete)'
+    st = table[k + 1][1] if k + 1 < len(table) else None
+    nd = ((S + dt.timedelta(days=st[0]), S + dt.timedelta(days=st[1])) if isinstance(st, tuple) else
+          (S + dt.timedelta(days=st), S + dt.timedelta(days=st))) if st is not None else None
+    return (table[k][0] + ' (model-inferred)', f'{prefix}-S{k + 1:02d}-MOD', 'model', 30, nxt, nd,
+            f'{dap} d after the observed planting date ({S:%d-%b-%Y}) → {table[k][0]} by the published {c["crop"]} stage durations; '
+            f'satellite curve could not confirm it ({stage_note or "too few clear crop-pixel composites"})', '')
+
+def freshness(d):
+    if d is None:
+        return 'No usable observation'
+    age = (TODAY - d).days
+    return 'Fresh (≤ 10 d)' if age <= 10 else 'Recent (11-20 d)' if age <= STALE_DAYS else 'Stale (> 20 d)'
+
+def valid_obs_date(v, base):
+    """Convert a day offset to a date; rejects anything before the Sentinel-2 / Sentinel-1 era or after today (no epoch dates)."""
+    if v is None:
+        return None
+    d = base + dt.timedelta(days=int(math.floor(v)))
+    return d if dt.date(2014, 4, 3) <= d <= TODAY else None
+
+EVIDENCE_PRESENCE = ('Confirmed – field verified', 'Detected – current-season satellite evidence', 'Probable crop identification')
+DOM_MIN_SHARE = 0.25          # a crop is called "dominant" only if its current-season evidence covers ≥ 25 % of active cropland
+T1_ROWS, T8_ROWS, DOM, DOM_NOTE, AREA_ROWS, OBS_TEH = [], [], {}, {}, [], []
 for r in TEH.itertuples():
     lgd = r.lgd
     geo_ha, cl_ha = GEO_AREA_HA.get(lgd, 0), CL_HA.get(lgd, 0)
@@ -1553,24 +2182,43 @@ for r in TEH.itertuples():
             rf = fnum(mp.get('rice_frac')) or 0
             coh = [(k, (fnum(mp.get(f'rice_coh_{k:02d}')) or 0) / rf if rf else 0) for k in range(len(RICE_BINS))]
             coh = [(k, sh_) for k, sh_ in coh if sh_ > 0]
+            G = ph['cx'].get('c10') if (ph and ph.get('cx')) else None      # sustained optical green-up of the paddy pixels
+            bin_a = lambda k: S1_START + dt.timedelta(days=RICE_BINS[k][0])
+            bin_b = lambda k: S1_START + dt.timedelta(days=RICE_BINS[k][1] - 1)
             if coh:
-                cohort_txt = 'Transplanting cohorts (share of paddy pixels): ' + ', '.join(
-                    f'{S1_START + dt.timedelta(days=RICE_BINS[k][0]):%d-%b}–{S1_START + dt.timedelta(days=RICE_BINS[k][1] - 1):%d-%b} {sh_:.0%}'
-                    for k, sh_ in coh if sh_ >= 0.05)
-                k1, sh1 = max(coh, key=lambda x: x[1])
-                k2 = max((x for x in coh if abs(x[0] - k1) == 1), key=lambda x: x[1], default=(k1, 0))
-                ks = sorted({k1, k2[0]}) if sh1 < 0.5 and sh1 + k2[1] >= 0.5 else [k1]
-                main_share = sum(sh_ for k, sh_ in coh if k in ks)
+                cohort_txt = 'Flooding-episode cohorts (share of paddy pixels): ' + ', '.join(
+                    f'{bin_a(k):%d-%b}–{bin_b(k):%d-%b} {sh_:.0%}' for k, sh_ in coh if sh_ >= 0.05)
+            # v3.4 fix 1: a radar flooding date is accepted only if the optical green-up follows it within 0-45 d
+            bin_m = lambda k: bin_a(k) + (bin_b(k) - bin_a(k)) / 2
+            # green-up is read from 14-day composites, so it can appear up to ~14 d before the true transplanting date
+            use = [(k, sh_) for k, sh_ in coh if -14 <= (G - bin_m(k)).days <= 45] if G else coh
+            tot = sum(sh_ for _, sh_ in use)
+            if G and coh and tot < sum(sh_ for _, sh_ in coh):
+                unc_notes.append(f'{1 - tot / sum(sh_ for _, sh_ in coh):.0%} of paddy pixels have flood episodes > 45 d before the optical '
+                                 f'green-up ({G:%d-%b}) – fields kept flooded before transplanting or an earlier crop; those dates ignored')
+            if use and tot >= 0.3 * sum(sh_ for _, sh_ in coh):
+                k1, sh1 = max(use, key=lambda x: x[1])
+                k2 = max((x for x in use if abs(x[0] - k1) == 1), key=lambda x: x[1], default=(k1, 0))
+                ks = sorted({k1, k2[0]}) if sh1 / tot < 0.5 and (sh1 + k2[1]) / tot >= 0.5 else [k1]
+                main_share = sum(sh_ for k, sh_ in use if k in ks) / tot
                 if main_share >= 0.5:
-                    a = S1_START + dt.timedelta(days=RICE_BINS[ks[0]][0]); b = S1_START + dt.timedelta(days=RICE_BINS[ks[-1]][1] - 1)
+                    a, b = bin_a(ks[0]), bin_b(ks[-1])
                     e1, e2 = a - dt.timedelta(days=6), b + dt.timedelta(days=ASSUMPTION_PUDDLE_TO_TRANSPLANT[1])
                     S = a + (b - a) / 2
-                    s_method = (f'Sentinel-1: start of the latest flooding episode (puddling) of the main transplanting cohort '
-                                f'({main_share:.0%} of paddy pixels); transplanting 0-{ASSUMPTION_PUDDLE_TO_TRANSPLANT[1]} d later (ASSUMPTION); '
-                                f'±6 d S1 revisit')
+                    s_method = (f'Sentinel-1: start of the latest flooding episode (puddling) of the main cohort ({main_share:.0%} of '
+                                f'paddy pixels whose flooding is followed by optical green-up within 45 d); transplanting 0-'
+                                f'{ASSUMPTION_PUDDLE_TO_TRANSPLANT[1]} d later (ASSUMPTION); ±6 d S1 revisit')
                     s_w = 0.8 if main_share >= 0.7 else 0.6
-                else:
-                    unc_notes.append('transplanting dates spread over several cohorts (no cohort ≥ 50 %) – one stage cannot represent the tehsil')
+            if S is None and G:
+                e1, e2 = G - dt.timedelta(days=ASSUMPTION_RICE_GREENUP_LAG[1]), G - dt.timedelta(days=ASSUMPTION_RICE_GREENUP_LAG[0])
+                S = e1 + (e2 - e1) / 2
+                s_method = (f'Optical green-up of the radar-confirmed paddy pixels ({G:%d-%b}) minus transplanting-to-green-up lag '
+                            f'{ASSUMPTION_RICE_GREENUP_LAG[0]}-{ASSUMPTION_RICE_GREENUP_LAG[1]} d (ASSUMPTION); radar flooding dates were '
+                            'spread or earlier than the crop cycle')
+                s_w = 0.5
+            if S is None and coh:
+                unc_notes.append('transplanting dates spread over several cohorts and no sustained optical green-up – one stage cannot '
+                                 'represent the tehsil')
         elif model == 'RICE_HARVESTED' and fnum(mp.get('rice_harv_t')) is not None:
             S = S1_START + dt.timedelta(days=int(fnum(mp['rice_harv_t'])))
             e1, e2 = S - dt.timedelta(days=6), S + dt.timedelta(days=ASSUMPTION_PUDDLE_TO_TRANSPLANT[1])
@@ -1598,9 +2246,9 @@ for r in TEH.itertuples():
         sow_conf = round(100 * s_w * (1 - min(1, (unc_days or 0) / 90))) if S else ''
         # rice: transplanting must precede optical green-up by 0-45 d, else the radar date is not trusted for staging
         greenup = ph['cx'].get('c10') if (ph and ph.get('cx')) else None
-        rice_conflict = bool(model == 'RICE' and S and greenup and not (-7 <= (greenup - S).days <= 45))
+        rice_conflict = bool(model == 'RICE' and S and greenup and not (-14 <= (greenup - S).days <= 45))
         if rice_conflict:
-            unc_notes.append(f'S1 transplanting ~{S:%d-%b} vs S2 green-up {greenup:%d-%b}: {(greenup - S).days:+d} d (expected 0 to +45) – '
+            unc_notes.append(f'S1 transplanting ~{S:%d-%b} vs S2 green-up {greenup:%d-%b}: {(greenup - S).days:+d} d (expected -14 to +45) – '
                              'dates inconsistent, stage not assigned')
 
         # ---- presence label (current-season evidence only; an old map never gives "High-confidence")
@@ -1608,7 +2256,7 @@ for r in TEH.itertuples():
             s1n = fnum(mp.get('rice_s1_obs')) or 0
             dwf = (fnum(mp.get('rice_dw_frac')) or 0) / (fnum(mp.get('rice_frac')) or 1)
             s2_ok = bool(ph and ph['cx'] and ph['phase'] in ('rising', 'peak', 'declining', 'post') and not rice_conflict)
-            c['presence'] = ('High-confidence satellite identification' if (s2_ok and s1n >= 6 and dwf >= 0.5)
+            c['presence'] = ('Detected – current-season satellite evidence' if (s2_ok and s1n >= 6 and dwf >= 0.5)
                              else 'Probable crop identification')
             if not s2_ok:
                 unc_notes.append('paddy flooding + radar canopy growth detected, but optical crop development not confirmed')
@@ -1616,9 +2264,10 @@ for r in TEH.itertuples():
                 unc_notes.append(f'Dynamic World labels only {dwf:.0%} of these pixels as crops / flooded vegetation (last 60 d)')
         if field:
             c['presence'] = 'Confirmed – field verified'
-        w_id = {'Confirmed – field verified': 1.0, 'High-confidence satellite identification': 0.85, 'Probable crop identification':
+        w_id = {'Confirmed – field verified': 1.0, 'Detected – current-season satellite evidence': 0.85, 'Probable crop identification':
                 (0.5 if 'Historical' in c['src'] else 0.55 if 'Satellite' in c['src'] else 0.3), 'Crop group identified, exact crop unknown': 0.35,
-                'Active cropland, crop unknown': 0.1, 'No active crop detected': 0.5, 'Insufficient data': 0.0}[c['presence']]
+                'Active cropland, crop unknown': 0.1, 'No active crop detected': 0.5, 'Insufficient data': 0.0,
+                'Candidate – flooded, no canopy rise yet': 0.15}[c['presence']]
         id_conf = round(100 * w_id * ((0.5 + 0.5 * dq) if 'Satellite' in c['src'] or 'Historical' in c['src'] else 1))
 
         # ---- crop-specific stage (each crop uses ONLY its own stage table; tehsil-wide curves are never used as a crop stage)
@@ -1691,6 +2340,10 @@ for r in TEH.itertuples():
         elif not table:
             stage_note = ('crop not resolved to a species with a sourced stage model' if c['group'] != 'Unidentified'
                           else 'crop unknown') + ' – stage not estimated'
+        if c.get('trend') == 'OTH' and final != UNC:
+            f_stage = min(f_stage, 0.6)
+            unc_notes.append('stage read from the curve of all remaining annual cropland, where this crop dominates the modelled mix – '
+                             'conditional on the crop identity')
         if model in ('Maize', 'Wheat') and final != UNC and 'Historical' in c['src']:
             f_stage = min(f_stage, 0.6)
             unc_notes.append(f'{model.lower()} identity is from a 2021 map + current activity (not verified this season) – stage is conditional on the crop')
@@ -1737,7 +2390,8 @@ for r in TEH.itertuples():
             readiness, days_left = NA, None
         harv_conf = round((sow_conf or 0) * (0.8 if final != UNC else 0.4)) if harvest_lo else ''
         if harvest_lo:
-            h_txt = ((f'Maturity {wtxt(mat_lo, mat_hi)} | ' if mat_lo and prefix != 'RICE' else '')
+            h_txt = (('IF sown within the recommended window (sowing NOT observed): ' if s_w < 0.5 and not field else
+                      'From the observed planting date: ') + (f'Maturity {wtxt(mat_lo, mat_hi)} | ' if mat_lo and prefix != 'RICE' else '')
                      + f'Harvest {wtxt(harvest_lo, harvest_hi)} ({readiness})'
                      + (' – rice harvest-ready at physiological maturity' if prefix == 'RICE' else '')
                      + f' | harvest-date confidence {harv_conf} (provisional score)')
@@ -1789,7 +2443,7 @@ for r in TEH.itertuples():
             reject.append('QC1: cereal stage on sugarcane')
         if not crop_trend and final != UNC and not field and model not in ('RICE_RECENT', 'RICE_HARVESTED'):
             reject.append('QC2: stage without crop-specific pixels')
-        if 'Historical' in c['src'] and c['presence'] in ('High-confidence satellite identification', 'Confirmed – field verified') and not field:
+        if 'Historical' in c['src'] and c['presence'] in ('Detected – current-season satellite evidence', 'Confirmed – field verified') and not field:
             qc.append('QC3: historical map cannot confirm current presence'); c['presence'] = 'Probable crop identification'
         if over > 1:
             qc.append(f'QC5: identified crop area exceeds active cropland by {over:,.0f} ha')
@@ -1809,11 +2463,14 @@ for r in TEH.itertuples():
             reject.append('QC13: stage not in this crop\'s own stage sequence')
         if fnum(mp.get('active_frac')) is None:
             qc.append('QC14: active-cropland fraction missing – areas not computed (not zero)')
-        s2_last = fnum(cur.get('s2_last_t')); s1_last = fnum(cur.get('s1_last_t'))
-        s2_last_d = (TODAY - dt.timedelta(days=30) + dt.timedelta(days=int(s2_last))) if s2_last is not None else None
-        s1_last_d = (TODAY - dt.timedelta(days=30) + dt.timedelta(days=int(s1_last))) if s1_last is not None else None
-        if s2_last_d is None or (TODAY - s2_last_d).days > 20:
-            qc.append('QC15: no clear Sentinel-2 scene in the last 20 days (mean over cropland) – optical evidence stale')
+        # v4.0 actual acquisition dates (OBS reduce): max = latest scene with any clear cropland pixel, median = typical latest clear date
+        _ob = TODAY - dt.timedelta(days=60)
+        s2_last_d = valid_obs_date(fnum(cur.get('s2_day_max')), _ob); s2_med_d = valid_obs_date(fnum(cur.get('s2_day_median')), _ob)
+        s1_last_d = valid_obs_date(fnum(cur.get('s1_day_max')), _ob)
+        usable_d = max([d for d in (s2_med_d, s1_last_d if prefix == 'RICE' else None) if d], default=None)
+        fresh = freshness(s2_med_d)
+        if s2_med_d is None or (TODAY - s2_med_d).days > STALE_DAYS:
+            qc.append(f'QC15: typical latest clear Sentinel-2 date over cropland {ds(s2_med_d) or "none in 60 d"} – optical evidence stale')
         if c['src'].startswith('Historical') and not field:
             qc.append('QC16: crop identity from a 2021 map + current greenness – unverified this season')
         if reject and not field:
@@ -1822,33 +2479,89 @@ for r in TEH.itertuples():
             final, code, stage_conf, prev_s, next_s, next_date, stage_win = UNC, 'NOT-DETERMINED', 0, '', '', None, None
             reason += ' | Publish gate: ' + '; '.join(reject) + ' → Stage not determined'
             est_stage = est_stage.split(' | current stage window')[0]
+        # ---- v4.0 stage resolution: satellite-observed / model-inferred / field / explicit unresolved status (never generic)
+        stage_kind, unres_reason, stage_rng = None, '', (None, None)
+        if field and final != UNC:
+            stage_kind = 'field'
+        elif final != UNC and model == 'RICE_HARVESTED':
+            stage_kind = 'satellite'
+        elif final != UNC and table and S and s_w >= 0.5 and model != 'RICE_RECENT' and _dap_inconsistent(table, final, (TODAY - S).days):
+            # v4.0.1 (audit I-16): the curve picked a stage > 1 step away from the point days-after-planting (e.g. maize at 51 DAS
+            # reported "Silking – grain filling"); only the tail of the sowing-date uncertainty supported it → not publishable
+            _k0 = table[stage_index_at(table, (TODAY - S).days)][0]
+            stage_note = f'curve stage "{final}" is > 1 stage from the duration-model stage "{_k0}" at {(TODAY - S).days} d – contradicts'
+            final, code, stage_kind, stage_conf, next_s, next_date, why, unres_reason = resolve_unconfirmed(
+                c, model, table, S, True, None, prefix, stage_note, [], False, cal_cands)
+            reason += f' | Stage resolution – {why}'
+            qc.append(f'QC18: {unres_reason} ({stage_note})')
+        elif final != UNC:
+            stage_kind = 'satellite'
+            optical_only = prefix != 'RICE'
+            if optical_only and (s2_med_d is None or (TODAY - s2_med_d).days > STALE_DAYS):
+                stage_kind = 'model'          # do not call a stage satellite-confirmed on stale optical evidence
+                final = final + ' (model-inferred)'
+                unc_notes.append(f'optical evidence stale (typical latest clear S2 {ds(s2_med_d) or "none"}) – stage downgraded to model-inferred')
+                stage_conf = min(stage_conf or 0, 35)
+        else:
+            dur_hi = ((F_hi if prefix == 'RICE' else CROP_MODELS.get(model, {}).get('harvest', (0, 0))[1]) if table else None)
+            final, code, stage_kind, stage_conf, next_s, next_date, why, unres_reason = resolve_unconfirmed(
+                c, model, table, S, s_w >= 0.5, dur_hi, prefix, stage_note, reject, rice_conflict, cal_cands)
+            reason += f' | Stage resolution – {why}'
+            if stage_kind == 'model':
+                qc.append('QC17: stage MODEL-INFERRED from an observed planting date + crop durations – not confirmed by the satellite curve')
+            elif stage_kind == 'unresolved':
+                qc.append(f'QC18: {unres_reason}')
+        if stage_kind in ('satellite', 'model', 'field') and table and S:
+            k_ = next((k for k, t in enumerate(table) if final.split(' (')[0].split(' →')[0] == t[0]), None)
+            if k_ is not None:
+                stage_rng = stage_bounds(table, k_, S)
+        alt_stages = ', '.join(cn[0] for cn in cal_cands) if cal_cands else ''
+        # v4.0.1 (audit I-17): expected harvest must follow the OBSERVED stage – v3.5 kept a harvest date already in the past while the
+        # crop was still at pod / grain filling. Earliest harvest = start of the current stage + table time from that stage to harvest.
+        if stage_kind in ('satellite', 'model') and table and harvest_lo and stage_rng[0]:
+            _kc = next((k for k, t in enumerate(table) if final.split(' (')[0].split(' →')[0] == t[0]), None)
+            _kh = next((k for k, t in enumerate(table) if t[2] == 'Harvest'), len(table) - 1)
+            if _kc is not None and _kc < _kh:
+                _mid = lambda st: (st[0] + st[1]) / 2 if isinstance(st, tuple) else st
+                _earliest = stage_rng[0] + dt.timedelta(days=int(_mid(table[_kh][1]) - _mid(table[_kc][1])))
+                if harvest_hi < _earliest or harvest_lo + (harvest_hi - harvest_lo) / 2 < TODAY:
+                    _span = harvest_hi - harvest_lo
+                    harvest_lo = max(_earliest, TODAY); harvest_hi = harvest_lo + _span
+                    h_txt += f' | ADJUSTED to the observed stage: harvest {wtxt(harvest_lo, harvest_hi)}'
+                    qc.append('QC19: calendar harvest date was earlier than the observed stage allows – harvest window moved later')
         dq_status = 'Good' if (share >= 0.5 and ph and ph['n'] >= 8) else ('Fair' if share >= 0.2 else 'Poor')
         qc.insert(0, f'Data quality: {dq_status}')
 
         area_conf = {'Satellite (current season)': 75, 'Historical map (2021) + current activity': 45, 'Satellite (12-month greenness)': 55,
-                     'Modelled (IFPRI SPAM 2020)': 25, 'Govt district statistics (apportioned)': 40}.get(c['src'], 30)
+                     'Modelled (IFPRI SPAM 2020)': 25, 'Modelled (CROPGRIDS 2020)': 25,
+                     'Govt district statistics (apportioned)': 40}.get(c['src'], 30)
         confs = [x for x in (id_conf, stage_conf, sow_conf, area_conf) if isinstance(x, (int, float))]
         overall = round(np.mean(confs)) if confs else ''
         evid = (f'CropID {id_conf} | Stage {stage_conf} | Sowing {sow_conf or 0} | Harvest {harv_conf or 0} | Area {area_conf} | '
                 f'Health {health_conf} | Weather {wx_conf} — {PROVISIONAL}. Overall = mean(CropID, Stage, Sowing, Area).')
         refs = ['LGD', 'WORLDCOVER', 'S2', 'S1', 'ERA5'] + (['S1_RICE', 'TNAU_RICE_SEASONS', 'TNAU_RICE_NURSERY', 'RICE_PHASES', 'RICE_MILK_DOUGH']
                if model == 'RICE' else [CROP_MODELS[model]['ref'], 'TN_SEASONS_OTHER'] if model in CROP_MODELS else []) + \
-               (['WORLDCEREAL'] if 'Historical' in c['src'] else []) + (['SPAM'] if 'SPAM' in c['src'] else []) + \
+               (['WORLDCEREAL'] if 'Historical' in c['src'] else []) + ([MIX_REF] if c['src'] == MIX_SRC or c.get('perennial') else []) + \
                (['GDD_BASE'] if gdd is not None else []) + (['IMD_HEAVY'] if heavy is not None else [])
         source = ' || '.join(REFS[k] for k in dict.fromkeys(refs))
         insight = (f"{c['crop']}: {final if final != UNC else 'stage uncertain'}"
-                   + (f"; planted ~{S:%d-%b} ({s_method.split(' (')[0].split(';')[0]})" if S else '')
+                   + (f"; planted ~{S:%d-%b} ({s_method.split(' (')[0].split(';')[0]})" if (S and s_w >= 0.5) else '')
                    + (f"; harvest {wtxt(harvest_lo, harvest_hi)}" if harvest_lo else '')
                    + f"; {health.split(';')[0]}"
                    + ('. Field verification recommended: ' + ('confirm crop identity' if c['presence'] not in
-                      ('High-confidence satellite identification', 'Confirmed – field verified') else 'confirm stage')
+                      ('Detected – current-season satellite evidence', 'Confirmed – field verified') else 'confirm stage')
                       if not field else ''))
         geo_val = '; '.join(x for x in [
             'LGD codes present' if (r.slgd and r.dlgd and lgd) else 'Missing LGD code',
             'duplicate tehsil name in district (disambiguated by LGD code)' if DUP_NAME.get(lgd) else None,
             f'area {geo_ha:,.0f} ha (EPSG:6933 equal-area, full-resolution LGD polygon)'] if x)
         s2s, s1s = g('s2_scenes'), g('s1_scenes')
-        sow_ev = (f'{s_method}; uncertainty ±{(unc_days or 0) // 2} d' if S else 'Not estimable – no crop-specific signal or calendar window')
+        s_obs = bool(S) and s_w >= 0.5
+        sow_ev = (f'{s_method}; uncertainty ±{(unc_days or 0) // 2} d' if s_obs else
+                  f'Recommended sowing window only – NOT an observed sowing date ({s_method})' if S else
+                  'Not estimable – no crop-specific signal or calendar window')
+        if S and not s_obs:
+            sow_conf = ''
 
         T1_ROWS.append([r.state, r.slgd, r.district, r.dlgd, r.tehsil, lgd, BOUNDARY_UNIT,
             c['crop'], season_lbl, c['presence'],
@@ -1856,26 +2569,33 @@ for r in TEH.itertuples():
             f"Alternatives: {c['alts']} | Ground verification: {'Yes' if field else 'No'} | Presence score {id_conf}/100 is a provisional "
             f"rubric score, NOT a probability", id_conf,
             round(c['area'], 1), round(cl_ha, 1), (round(c['darea'], 1) if c['darea'] else ''), f"{c['ev']} [{c['src']}] || {area_text}",
-            ds(S), ds(e1), ds(e2), sow_conf, sow_ev,
-            sat_stage, est_stage, final, code, ('Field observation' if field and f_stage == 1.0 else
-                ('Sentinel-1 transplanting date + TNAU/IRRI rice stage durations + S2 NDVI/EVI and S1 VH curves of paddy pixels'
-                 if prefix == 'RICE' and model == 'RICE' else
-                 'Sentinel-1 recent flooding + TNAU rice calendar' if model == 'RICE_RECENT' else
-                 'Crop-pixel S2 NDVI/EVI curves + published crop-specific stage durations')
-                if (table and final != UNC) else ('Calendar only – NOT confirmed, not used as the stage' if table else NA)),
-            ds(s2_last_d) if s2_last_d else (ds(ph['obs']) if ph and ph['obs'] else ''), stage_conf, reason, h_txt,
+            ds(S) if s_obs else '', ds(e1), ds(e2), sow_conf, sow_ev,
+            sat_stage, est_stage, final, code, (STAGE_METHOD[stage_kind] + (
+                ' | Sentinel-1 transplanting date + TNAU/IRRI rice stage durations + S2 NDVI/EVI and S1 VH curves of paddy pixels'
+                if prefix == 'RICE' and model == 'RICE' else
+                ' | Sentinel-1 recent flooding + TNAU rice calendar' if model == 'RICE_RECENT' else
+                ' | Sentinel-1 paddy cycle + Sentinel-2 NDVI after harvest' if model == 'RICE_HARVESTED' else
+                ' | crop-pixel S2 NDVI/EVI curves + published crop-specific stage durations' if table else '')),
+            ds(usable_d) if stage_kind in ('satellite', 'model') and usable_d else (ds(field.get('observation_date')) if field else ''),
+            stage_conf, reason, h_txt,
             health, wsig or NA, (f"Crop pixels: {ph['reason']}" if ph else f"Tehsil cropland (context only): {ph_all['reason']}"), insight,
             r4(g('NDVI_CUR')), r4(g('EVI_CUR')), r4(g('NDRE_CUR')), r4(g('NDMI_CUR')), r4(g('NDWI_CUR')),
             r4(g('s1_VV')), r4(g('s1_VH')), r4(g('VV_VH')),
             ' | '.join('' if v is None else f'{v:.2f}' for v in (crop_trend if crop_trend else trend_all)) +
             (' [crop pixels]' if crop_trend else ' [tehsil cropland]'),
             pr_(rain), rain_period, pr_(t30),
-            round(share, 3), (f"{(s2s or 0):.0f} / {(s1s or 0):.0f} in last 30 d | last clear S2 ≈ {ds(s2_last_d) or 'none'} | "
-                              f"last S1 ≈ {ds(s1_last_d) or 'none'} | latest optical composite {TREND_ENDS[-1] - dt.timedelta(days=14)} to "
-                              f"{TREND_ENDS[-1]}"), 'Field verified' if field else 'Not field-verified',
-            geo_val, evid, '; '.join(qc), overall, MODEL_VERSION, source, ds(TODAY), RUN_ID])
-        if ci == 0:
-            DOM[lgd] = (c['crop'], season_lbl, final)
+            round(share, 3), (f"{(s2s or 0):.0f} / {(s1s or 0):.0f} clear observations per cropland pixel in last 30 d | latest S2 scene "
+                              f"with clear cropland {ds(s2_last_d) or 'none in 60 d'} (typical latest clear date {ds(s2_med_d) or 'none'}) | "
+                              f"latest S1 scene {ds(s1_last_d) or 'none in 60 d'}"), 'Field verified' if field else 'Not field-verified',
+            geo_val, evid, '; '.join(qc), overall, MODEL_VERSION, source, ds(TODAY), RUN_ID,
+            # ---- v4.0 appended columns (existing 57 unchanged)
+            ds(stage_rng[0]) if stage_rng[0] else '', ds(stage_rng[1]) if stage_rng[1] else '',
+            ds(s2_last_d) or '', ds(s1_last_d) or '', ds(usable_d) or '', (TODAY - usable_d).days if usable_d else '',
+            fresh, STAGE_METHOD[stage_kind], {'field': 'Field-verified', 'satellite': 'Satellite-observed (not field-verified)',
+                                              'model': 'Model-inferred (not satellite-confirmed)', 'fallow': 'Satellite-observed',
+                                              'unresolved': 'Unresolved'}[stage_kind],
+            alt_stages, (f'{unres_reason} → next action: {NEXT_ACTION.get(unres_reason, "")}' if unres_reason else ''),
+            c['alts'], AREA_BASIS.get(c['group'], 'Seasonal crop area this season (current-season satellite pixels)')])
 
         # ---- Tab 8: ideal windows from TNAU calendar + published stage durations (fallback: tehsil satellite history)
         ideal_src, ideal_conf, w_sow, dur_txt, ideal_h, nursery_mid = NA, '', None, '', None, 0
@@ -1931,39 +2651,413 @@ for r in TEH.itertuples():
             i_s = base_w[0] + dt.timedelta(days=s_lo)
             i_e = (base_w[1] + dt.timedelta(days=e_hi)) if e_hi is not None else None
             act = dev = ''
-            if final_bucket is not None and bi <= final_bucket and S:
+            if final_bucket is not None and bi <= final_bucket and S and s_w >= 0.5:
                 a_d = S + dt.timedelta(days=s_lo)
                 i_mid = i_s + (base_w[1] - base_w[0]) / 2          # deviation vs the MIDDLE of the ideal window (v3.0 used its first day)
                 act, dev = ds(a_d), (a_d - i_mid).days
             bucket_cols += [ds(i_s), ds(i_e), act, dev]
         sow_dev = timing = ''
-        if w_sow and S:
+        if w_sow and S and s_w >= 0.5:
             mid = w_sow[0] + (w_sow[1] - w_sow[0]) / 2
             ref_S = S - dt.timedelta(days=nursery_mid) if prefix == 'RICE' else S   # rice: compare nursery sowing with TNAU window
             sow_dev = (ref_S - mid).days
             timing = 'Early' if ref_S < w_sow[0] else ('Late' if ref_S > w_sow[1] else 'On Time')
         nb = next((t[2] for t in (table or []) if t[0] == next_s), None)
+        if stage_kind not in ('satellite', 'model', 'field'):
+            nb, next_s, next_date = None, '', None
+        m_cat, m_op, m_eq = machinery_for(model, nb)
+        obs_S = S if (S and s_w >= 0.5) else None
+        if stage_kind in ('satellite', 'model', 'field') and obs_S and (c['area'] or 0) > 0:     # v4.1 input for the district calendar
+            OBS_TEH.append(dict(dlgd=r.dlgd, lgd=lgd, crop=('Rice' if prefix == 'RICE' else c['crop']), S=obs_S, area=c['area'],
+                                stage=final, kind=stage_kind))
         T8_ROWS.append([r.state, r.slgd, r.district, r.dlgd, r.tehsil, lgd, c['crop'], season_lbl, final,
             ideal_src, ideal_conf, wtxt(*w_sow) if w_sow else NA, wtxt(*ideal_h) if ideal_h else NA, dur_txt or NA,
-            (ds(S) + (' (transplanting' if prefix == 'RICE' else ' (sowing') + (', estimated)' if s_w < 1 else ', field record)')) if S else '', sow_dev, timing or NA,
-            ds(harvest_lo + (harvest_hi - harvest_lo) / 2) if harvest_lo else '', (max(0, (harvest_lo + (harvest_hi - harvest_lo) / 2 - TODAY).days) if harvest_lo else ''),
-            next_s or '—', (ds(next_date[0]) if next_date else ''), MACHINERY_BY_BUCKET.get(nb, 'None') if nb else 'None']
-            + bucket_cols + ['; '.join(qc), RUN_ID])
+            (ds(obs_S) + (' (transplanting' if prefix == 'RICE' else ' (sowing') + (', estimated from satellite)' if s_w < 1 else ', field record)')) if obs_S else '', sow_dev, timing or NA,
+            ds(harvest_lo + (harvest_hi - harvest_lo) / 2) if (harvest_lo and obs_S) else '',
+            (max(0, (harvest_lo + (harvest_hi - harvest_lo) / 2 - TODAY).days) if (harvest_lo and obs_S) else ''),
+            next_s or '—', (ds(next_date[0]) if next_date else ''), m_cat]
+            + bucket_cols + ['; '.join(qc), RUN_ID,
+            # v4.0 appended
+            m_op or ('Not applicable – stage unresolved' if stage_kind == 'unresolved' else ''), m_eq,
+            (f"{CROP_FAMILY.get(model, '')} × next stage '{next_s}' ({nb}) – {REFS['MACHINERY']}" if m_op else ''),
+            'Observed planting date' if obs_S else ('Recommended window only – no observed sowing date' if S else 'No sowing reference')])
 
     # ---- QC12: different crops in one tehsil must not share an identical stage + planting date without independent evidence
     mine = [x for x in T1_ROWS if x[5] == lgd]
+    # ---- v4.0 Dominant crop for Tabs 2-7 = the crop (or perennial group) with current-season evidence covering the largest area,
+    #      ONLY if it covers ≥ DOM_MIN_SHARE of active cropland; otherwise an explicit "not established" status (no prior-based names)
+    _act = max(area_bal['active'], 1)
+    _agg = {}
+    for x in mine:
+        if x[9] in EVIDENCE_PRESENCE or x[7] == 'Perennial / plantation crops (type not separable)':
+            _k = x[7].split(' – ')[0] if x[7].startswith('Rice (paddy)') else x[7]
+            _agg[_k] = _agg.get(_k, 0) + (x[12] or 0)
+    _unk = sum(x[12] or 0 for x in mine if x[7] == 'Active cropland – crop unknown')
+    _prior = next((x[68] for x in mine if x[7] == 'Active cropland – crop unknown'), '')
+    if _agg and max(_agg.values()) / _act >= DOM_MIN_SHARE:
+        _crop, _a = max(_agg.items(), key=lambda kv: kv[1])
+        _row = max((x for x in mine if x[7] == _crop or x[7].startswith(_crop + ' – ')), key=lambda x: x[12] or 0)
+        DOM[lgd] = (_crop, _row[8], _row[23])
+        DOM_NOTE[lgd] = (f'Dominant crop = largest crop with current-season evidence: {_crop} {_a:,.0f} ha = {min(1, _a / _act):.0%} of '
+                         f'active cropland ({_row[9]}; stage: {_row[65]}); unidentified active cropland {_unk:,.0f} ha')
+    elif area_bal['active'] < 1 and share >= 0.2:
+        DOM[lgd] = ('Fallow – no active crop', mine[0][8] if mine else f'{SEASON} {SEASON_START.year}', 'Fallow – no active crop')
+        DOM_NOTE[lgd] = 'No cropland pixel was green this season (Sentinel-2 max NDVI < 0.35)'
+    else:
+        _top = max(_agg.items(), key=lambda kv: kv[1]) if _agg else None
+        DOM[lgd] = ('Not established – ' + (f'largest identified crop {_top[0]} covers only {_top[1] / _act:.0%} of active cropland'
+                                             if _top else 'no crop identified with current-season evidence'),
+                    mine[0][8] if mine else f'{SEASON} {SEASON_START.year}', U_IDENTITY)
+        DOM_NOTE[lgd] = (f'Dominant crop not established: identified crops cover < {DOM_MIN_SHARE:.0%} of active cropland '
+                         f'({_unk:,.0f} ha unidentified). {_prior}')
     seen = {}
     for x in mine:
-        if x[23] != UNC:
+        if x[23] != UNC and x[23] not in UNRESOLVED and x[23] != 'Fallow – no active crop':
             seen.setdefault((x[23], x[16]), []).append(x)
     for (stg, sd), xs in seen.items():
         if len({x[7] for x in xs}) > 1:
             for x in xs:
                 x[51] += '; QC12: identical stage and planting date as another crop in this tehsil – check independence'
 
-T1_BY_KIND = Counter('single stage' if (x[23] != UNC and '(transition)' not in x[23]) else
-                     'transition (2 consecutive stages)' if x[23] != UNC else 'Stage not determined' for x in T1_ROWS)
-print(f'✅ Tab 1 rows: {len(T1_ROWS)} | Tab 8 rows: {len(T8_ROWS)} | ' + ' | '.join(f'{k}: {v}' for k, v in T1_BY_KIND.items()))
+# ---- v4.8: ONE row per (tehsil, crop). Paddy used to appear as up to four rows per tehsil ("Rice (paddy)", "– newly transplanted",
+#      "– harvested this season", "Possible paddy – …"). Each part is still modelled separately above (its own stage), then merged:
+#      • crop = "Rice (paddy)"; area = all paddy this season (growing + newly transplanted + harvested) – the same definition the
+#        reference checks use; • stage, sowing date, harvest window, confidences = the largest GROWING part (harvested only if
+#        nothing is growing); • sowing earliest/latest span every growing part; • the other parts' stages, sowing dates and areas
+#        are listed in "Crop Area Evidence" and "Alternative Stage Candidates"; • possible paddy (flooded, no canopy rise yet) is
+#        NOT counted as rice – its area is reported in the evidence text (a tehsil with ONLY possible paddy keeps that one row).
+RICE_PARTS = {'Rice (paddy)': 'growing', 'Rice (paddy) – newly transplanted': 'newly transplanted',
+              'Rice (paddy) – harvested this season': 'harvested this season'}
+RICE_POSSIBLE = 'Possible paddy – flooded, no canopy rise yet'
+
+def crop_family(name):
+    """Crop family used for uniqueness: all paddy parts → 'Rice (paddy)'; everything else is its own crop name."""
+    n_ = str(name)
+    return 'Rice (paddy)' if (n_ in RICE_PARTS or n_ == RICE_POSSIBLE) else n_
+
+def merge_rice_rows(rows):
+    by_teh, order = {}, []
+    for x in rows:
+        if x[5] not in by_teh:
+            order.append(x[5])
+        by_teh.setdefault(x[5], []).append(x)
+    out = []
+    for lgd_ in order:
+        mine_ = by_teh[lgd_]
+        parts = [x for x in mine_ if x[7] in RICE_PARTS]
+        poss = [x for x in mine_ if x[7] == RICE_POSSIBLE]
+        rest = [x for x in mine_ if x[7] not in RICE_PARTS and x[7] != RICE_POSSIBLE]
+        if not parts:                                   # no confirmed paddy: keep at most the one possible-paddy row
+            out += rest + poss[:1]
+            continue
+        growing = [x for x in parts if RICE_PARTS[x[7]] != 'harvested this season']
+        prim = max(growing or parts, key=lambda x: x[12] or 0)
+        m = list(prim)
+        m[7] = 'Rice (paddy)'
+        m[12] = round(sum(x[12] or 0 for x in parts), 1)
+        e1 = [x[17] for x in growing if x[17]]
+        e2 = [x[18] for x in growing if x[18]]
+        if e1:
+            m[17] = min(e1)
+        if e2:
+            m[18] = max(e2)
+        def _part(x):
+            sow_ = f', sown/transplanted ~{x[16]}' if x[16] else ''
+            return f'{x[12] or 0:,.0f} ha {RICE_PARTS[x[7]]} ({x[23]}{sow_})'
+        comp = 'Paddy this season ' + f'{m[12]:,.0f} ha = ' + ' + '.join(_part(x) for x in sorted(parts, key=lambda x: -(x[12] or 0)))
+        if poss:
+            comp += (f'; plus {sum(x[12] or 0 for x in poss):,.0f} ha POSSIBLE paddy (flooded, no canopy rise yet) – NOT counted '
+                     'in the paddy area')
+        m[15] = comp + ' || ' + str(prim[15])
+        others = [x for x in parts if x is not prim]
+        if others:
+            alt_ = '; '.join(f'{RICE_PARTS[x[7]]} part: {x[23]} ({x[12] or 0:,.0f} ha)' for x in others)
+            m[66] = (str(prim[66]) + ' | ' if str(prim[66]).strip() else '') + 'Other paddy parts in this tehsil – ' + alt_
+        qc_ = []
+        for x in [prim] + others:
+            for q_ in str(x[51]).split('; '):
+                if q_ and q_ not in qc_:
+                    qc_.append(q_)
+        m[51] = '; '.join(qc_)
+        m[69] = (str(prim[69]) + ' | ' if str(prim[69]).strip() else '') + \
+                'Area = growing + newly transplanted + harvested paddy this season (one row per crop)'
+        out += [m] + rest
+    return out
+
+_n_before = len(T1_ROWS)
+T1_ROWS = merge_rice_rows(T1_ROWS)
+print(f'🧩 One row per tehsil × crop: {_n_before} → {len(T1_ROWS)} rows (paddy parts merged into one "Rice (paddy)" row)')
+
+T1_BY_KIND = Counter(x[65] for x in T1_ROWS)
+print(f'✅ Tab 1 rows: {len(T1_ROWS)} | tehsil calendar rows (internal): {len(T8_ROWS)} | ' + ' | '.join(f'{k}: {v}' for k, v in T1_BY_KIND.items()))
+
+
+# ===== CELL 10b: Tab 8 – Ideal_Crop_Window at DISTRICT level (v4.1) =====
+# One row per district × crop × season from the sourced district crop calendar (data/tn_district_crop_calendar.csv, built from the
+# TNAU Agritech "Seasons & Varieties" pages and the TNAU Crop Production Guide). Tehsil-level calendars were dropped: TNAU publishes
+# calendars per district / zone, so a tehsil row only repeated (or mis-assigned) the district recommendation. Current-season
+# observations are aggregated from tehsils WITH an observed planting date (Sentinel-1 / green-up) – never from calendar assumptions.
+import calendar
+T8T_HEADER, T8T_ROWS = T8_HEADER, T8_ROWS          # tehsil-level rows kept internally only (acceptance tests, not written)
+CAL_FILE = 'tn_district_crop_calendar.csv'
+CAL_CROP_MODEL = {'Rice': 'RICE', 'Maize': 'Maize', 'Groundnut': 'Groundnut', 'Cotton': 'Cotton', 'Black gram': 'Black gram',
+                  'Green gram': 'Green gram', 'Sugarcane': 'Sugarcane'}
+CAL_FAMILY = {'Pearl millet (Cumbu)': 'millet', 'Finger millet (Ragi)': 'millet', 'Sorghum (Cholam)': 'millet', 'Red gram': 'pulses',
+              'Bengal gram (Chickpea)': 'pulses', 'Sesame (Gingelly)': 'sesame', 'Sunflower': 'sunflower'}
+MACHINERY.update({
+    ('millet', 'Land Prep'): ('Land preparation', 'Cultivator / rotavator'), ('millet', 'Sowing'): ('Sowing', 'Seed drill'),
+    ('millet', 'Harvest'): ('Harvesting + threshing', 'Reaper or manual harvest; multi-crop thresher'),
+    ('sesame', 'Land Prep'): ('Land preparation', 'Cultivator / rotavator'), ('sesame', 'Sowing'): ('Sowing', 'Seed drill (sand-mixed seed)'),
+    ('sesame', 'Harvest'): ('Harvesting + threshing', 'Manual cutting, drying and threshing; multi-crop thresher'),
+    ('sunflower', 'Land Prep'): ('Land preparation', 'Cultivator / rotavator; ridger'), ('sunflower', 'Sowing'): ('Sowing', 'Planter / seed drill'),
+    ('sunflower', 'Harvest'): ('Head harvesting + threshing', 'Manual head cutting; sunflower thresher'),
+})
+DIST_ALIAS = {'trichy': 'tiruchirappalli', 'tiruchirapalli': 'tiruchirappalli', 'thoothukudi': 'tuticorin', 'kanyakumari': 'kanniyakumari',
+              'sivagangai': 'sivaganga', 'tiruvarur': 'thiruvarur', 'tiruvallur': 'thiruvallur', 'kancheepuram': 'kanchipuram',
+              'tirupur': 'tiruppur', 'pudukottai': 'pudukkottai', 'perumbalur': 'perambalur', 'namakal': 'namakkal',
+              'nilgiris': 'the nilgiris', 'tirupattur': 'tirupathur', 'ramnad': 'ramanathapuram', 'villuppuram': 'villupuram'}
+DIST_CHILD = {'kanchipuram': ['chengalpattu'], 'tirunelveli': ['tenkasi'], 'villupuram': ['kallakurichi'], 'vellore': ['ranipet', 'tirupathur'],
+              'nagapattinam': ['mayiladuthurai']}       # districts created after the source tables were written
+TN_DISTRICTS = {'ariyalur', 'chengalpattu', 'chennai', 'coimbatore', 'cuddalore', 'dharmapuri', 'dindigul', 'erode', 'kallakurichi',
+                'kanchipuram', 'kanniyakumari', 'karur', 'krishnagiri', 'madurai', 'mayiladuthurai', 'nagapattinam', 'namakkal',
+                'perambalur', 'pudukkottai', 'ramanathapuram', 'ranipet', 'salem', 'sivaganga', 'tenkasi', 'thanjavur', 'the nilgiris',
+                'theni', 'thiruvallur', 'thiruvarur', 'tiruchirappalli', 'tirunelveli', 'tirupathur', 'tiruppur', 'tiruvannamalai',
+                'tuticorin', 'vellore', 'villupuram', 'virudhunagar'}      # the 38 LGD districts (names as in the LGD boundary file)
+def _dk(n):
+    k = re.sub(r'\s+', ' ', str(n).strip().lower())
+    return DIST_ALIAS.get(k, k)
+
+def load_district_calendar():
+    for d in [globals().get('INPUT_DIR'), DRIVE_DIR, os.path.dirname(os.path.abspath(globals().get('__file__', '.'))), 'data']:
+        if d and os.path.exists(os.path.join(d, CAL_FILE)):
+            return pd.read_csv(os.path.join(d, CAL_FILE), dtype=str, keep_default_na=False)
+    return None
+
+DIST_TAB = TEH.drop_duplicates('dlgd')[['state', 'slgd', 'district', 'dlgd']]
+CAL = load_district_calendar()
+DCAL_ROWS, DCAL_QC = [], Counter()
+if CAL is not None:
+    tn_d = {_dk(x.district): x for x in DIST_TAB.itertuples() if norm_state(x.state) == 'TAMIL NADU'}
+    rice_d = set()
+    def _expand(spec, crop):
+        if spec == 'ALL':
+            out = TN_DISTRICTS - {'chennai'}
+        elif spec.startswith('ALL_EXCEPT:'):
+            out = TN_DISTRICTS - {'chennai'} - {_dk(n) for n in spec.split(':', 1)[1].split(';')}
+        elif spec == 'ALL_RICE':
+            out = set(rice_d)
+        else:
+            out = {_dk(n) for n in spec.split(';') if n.strip()}
+        inherited = {}
+        for par, kids in DIST_CHILD.items():
+            if par in out:
+                for k in kids:
+                    if k not in out:
+                        inherited[k] = par
+        unknown = {k for k in out | set(inherited) if k not in TN_DISTRICTS}
+        assert not unknown, f'calendar district names are not Tamil Nadu LGD districts: {unknown}'
+        keep = {k for k in out | set(inherited) if k in tn_d}          # only districts inside this run
+        return keep, {k: v for k, v in inherited.items() if k in keep}
+    for row in CAL[CAL.crop == 'Rice'].itertuples():
+        if row.districts not in ('ALL_RICE',):
+            rice_d |= {_dk(n) for n in row.districts.split(';')}
+            rice_d |= {k for par, kids in DIST_CHILD.items() if par in rice_d for k in kids}
+
+    def _cycle(m1, m2, dmax):
+        """Sowing window of the cycle that is running now (sown ≤ dmax days ago) or the next one."""
+        best = None
+        for y in (TODAY.year - 1, TODAY.year, TODAY.year + 1):
+            a = dt.date(y, m1, 1)
+            b = dt.date(y + (1 if m2 < m1 else 0), m2, calendar.monthrange(y + (1 if m2 < m1 else 0), m2)[1])
+            if a - dt.timedelta(days=0) <= TODAY + dt.timedelta(days=365) and b + dt.timedelta(days=(dmax or 120) + 15) >= TODAY:
+                if best is None or a < best[0]:
+                    best = (a, b)
+        return best
+
+    # each observed tehsil is assigned to ONE season row: the one whose sowing (rice: transplanting) window is nearest its
+    # observed planting date and contains it ±15/30 d – overlapping seasons (e.g. Late Samba / Late Thaladi) never double count
+    _win = {}
+    for i_, cr in enumerate(CAL.itertuples()):
+        w_ = _cycle(int(cr.sow_month_start), int(cr.sow_month_end), int(cr.duration_max) if cr.duration_max else None)
+        if w_ and cr.crop == 'Rice':
+            w_ = (w_[0] + dt.timedelta(days=18), w_[1] + dt.timedelta(days=40))
+        _win[i_] = w_
+    OBS_ROW = {}
+    for k_, o in enumerate(OBS_TEH):
+        best = None
+        for i_, cr in enumerate(CAL.itertuples()):
+            w_ = _win[i_]
+            if cr.crop != o['crop'] or not w_:
+                continue
+            tol = dt.timedelta(days=15 if cr.crop == 'Rice' else 30)
+            if not (w_[0] - tol <= o['S'] <= w_[1] + tol):
+                continue
+            ex_ = cr.districts
+            names = None if (ex_ in ('ALL', 'ALL_RICE') or ex_.startswith('ALL_EXCEPT:')) else {_dk(n) for n in ex_.split(';')}
+            dname = _dk(DIST_TAB.set_index('dlgd').district.get(o['dlgd'], ''))
+            if names is not None and dname not in names and not any(dname in kids and par in names for par, kids in DIST_CHILD.items()):
+                continue
+            if ex_ == 'ALL_RICE' and dname not in rice_d:
+                continue
+            if ex_.startswith('ALL_EXCEPT:') and dname in {_dk(n) for n in ex_.split(':', 1)[1].split(';')}:
+                continue
+            gap = abs((o['S'] - (w_[0] + (w_[1] - w_[0]) / 2)).days)
+            if best is None or gap < best[0]:
+                best = (gap, i_)
+        if best:
+            OBS_ROW[k_] = best[1]
+    for i_cal, cr in enumerate(CAL.itertuples()):
+        dmin = int(cr.duration_min) if cr.duration_min else None
+        dmax = int(cr.duration_max) if cr.duration_max else None
+        m1, m2 = int(cr.sow_month_start), int(cr.sow_month_end)
+        dists, inherited = _expand(cr.districts, cr.crop)
+        model = CAL_CROP_MODEL.get(cr.crop)
+        fam = CROP_FAMILY.get(model) if model else CAL_FAMILY.get(cr.crop)
+        w = _cycle(m1, m2, dmax)
+        harvest_w = (w[0] + dt.timedelta(days=dmin), w[1] + dt.timedelta(days=dmax)) if (w and dmin and dmax) else None
+        rice = model == 'RICE'
+        if rice:                       # TNAU rice months = nursery sowing; transplanting 18-40 d later (REFS TNAU_RICE_NURSERY)
+            # v4.2: seedling age by duration class (TNAU: short 18-22 d, medium 25-30 d, long 35-40 d) instead of 18-40 d for all
+            nur = (18, 22) if (dmax or 0) <= 120 else ((25, 30) if (dmax or 0) <= 140 else (35, 40))
+            tw = (w[0] + dt.timedelta(days=nur[0]), w[1] + dt.timedelta(days=nur[1])) if w else None
+        # status today
+        if not w:
+            status = 'Off-season'
+        elif TODAY < w[0]:
+            status = f'Upcoming – sowing window opens in {(w[0] - TODAY).days} d'
+        elif TODAY <= w[1]:
+            status = 'Sowing window open'
+        elif harvest_w and harvest_w[0] <= TODAY <= harvest_w[1]:
+            status = 'Harvest window (by calendar)'
+        elif harvest_w and TODAY > harvest_w[1]:
+            status = 'Completed (by calendar)'
+        else:
+            status = 'Crop in field (by calendar)'
+        # stage buckets (ideal), from the crop's sourced stage table only
+        table = None
+        if rice and dmin:
+            F = int((dmin + dmax) / 2) - 25 if dmax else None
+            table = [(n, d_, bk) for n, d_, bk, _ in rice_stage_table(F)] if F else None
+            base = tw
+        elif model in CROP_MODELS:
+            table = [(t[0], t[1], t[2]) for t in CROP_MODELS[model]['stages']]
+            base = w
+        buckets = {}
+        if table and w:
+            for n, d_, bk in table:
+                lo, hi = (d_ if isinstance(d_, tuple) else (d_, d_))
+                a, b = base[0] + dt.timedelta(days=lo), base[1] + dt.timedelta(days=hi)
+                if bk in buckets:
+                    buckets[bk] = (min(buckets[bk][0], a), max(buckets[bk][1], b))
+                else:
+                    buckets[bk] = (a, b)
+        elif w:
+            buckets['Land Prep'] = (w[0] - dt.timedelta(days=30), w[1] - dt.timedelta(days=1))
+            buckets['Sowing'] = w
+            if harvest_w:
+                buckets['Harvest'] = harvest_w
+        if harvest_w:
+            buckets['Harvest'] = harvest_w
+        exp_stage = ''
+        if table and w and base and base[0] <= TODAY:
+            names = []
+            for S_ in (base[1], base[0]):            # v4.2: latest sowing first → stages listed early … late
+                if S_ <= TODAY:
+                    names.append(table[max(0, min(len(table) - 1, sum(1 for n, d_, bk in table
+                                  if (TODAY - S_).days >= ((d_[0] + d_[1]) / 2 if isinstance(d_, tuple) else d_)) - 1))][0])
+            exp_stage = ' … '.join(dict.fromkeys(names)) + ' (calendar expectation if sown in the window – NOT observed)'
+        for dk in sorted(dists):
+            dr = tn_d[dk]
+            qc = []
+            if dk in inherited:
+                qc.append(f'calendar inherited from parent district {inherited[dk].title()} (district created after the source table)')
+            if cr.source_confidence != 'High':
+                qc.append(f'source confidence {cr.source_confidence}: {cr.note}')
+            if rice and tw:
+                qc.append(f'rice: Ideal Sowing Window = NURSERY sowing (TNAU); the "Sowing" stage columns = TRANSPLANTING '
+                          f'(nursery + {nur[0]}-{nur[1]} d seedling age)')
+            # ---- observed (current season) for this district × crop × season
+            obs = [o for k_, o in enumerate(OBS_TEH) if o['dlgd'] == dr.dlgd and OBS_ROW.get(k_) == i_cal]
+            o_area = round(sum(o['area'] for o in obs), 1) if obs else ''
+            o_S = o_dev = o_timing = o_stage = o_harv = o_days = ''
+            if obs:
+                srt = sorted(obs, key=lambda o: o['S'])
+                half, acc = sum(o['area'] for o in srt) / 2, 0
+                for o in srt:
+                    acc += o['area']
+                    if acc >= half:
+                        o_S = o['S']; break
+                ref_w = tw if rice else w
+                o_dev = (o_S - ref_w[1]).days if o_S > ref_w[1] else (o_S - ref_w[0]).days if o_S < ref_w[0] else 0
+                o_timing = 'Late' if o_dev > 0 else 'Early' if o_dev < 0 else 'On Time'
+                st_area = Counter()
+                for o in obs:
+                    st_area[o['stage'].replace(' (model-inferred)', '')] += o['area']
+                o_stage = st_area.most_common(1)[0][0] + (f' ({st_area.most_common(1)[0][1] / sum(st_area.values()):.0%} of observed area)'
+                                                         if len(st_area) > 1 else '')
+                if dmin and dmax:
+                    fd = ((dmin - 32, dmax - 18) if rice else (dmin, dmax))
+                    hl, hh = o_S + dt.timedelta(days=fd[0]), o_S + dt.timedelta(days=fd[1])
+                    o_harv = wtxt(hl, hh); o_days = max(0, (hl - TODAY).days)
+                if any(o['kind'] == 'model' for o in obs):
+                    qc.append('part of the observed stage is model-inferred (observed planting + durations)')
+            # ---- next operation + machinery (calendar status, refined by the observed stage)
+            nb = None
+            if o_stage and table:
+                cur = next((k for k, t in enumerate(table) if o_stage.startswith(t[0])), None)
+                if cur is not None and cur + 1 < len(table):
+                    nb = table[cur + 1][2]
+            elif status.startswith('Upcoming') and w and (w[0] - TODAY).days <= 45:
+                nb = 'Land Prep'
+            elif status == 'Sowing window open':
+                nb = 'Sowing'
+            elif status.startswith('Harvest window'):
+                nb = 'Harvest'
+            op, eq = MACHINERY.get((fam, nb), ('', '')) if (fam and nb) else ('', '')
+            m_cat = MACHINERY_BY_BUCKET.get(nb, 'None') if eq else 'None'
+            nwin = wtxt(*buckets[nb]) if (nb and nb in buckets) else ''
+            DCAL_QC[cr.source_confidence] += 1
+            DCAL_ROWS.append([dr.state, dr.slgd, dr.district, dr.dlgd, cr.crop, cr.season, cr.irrigation,
+                f'{cr.source}', cr.source_confidence, cr.note, cr.varieties,
+                wtxt(*w) if w else NA, wtxt(*harvest_w) if harvest_w else NA,
+                (f'{dmin}-{dmax}' if dmin and dmax and dmin != dmax else (str(dmin) if dmin else 'Not stated by source')), cr.duration_note,
+                status, exp_stage, o_area, len({o['lgd'] for o in obs}) if obs else 0, ds(o_S) if o_S else '', o_dev, o_timing or NA,
+                o_stage, o_harv, o_days, op or ('No machine operation due' if nb else ''), nwin, m_cat, eq]
+                + [x for bk in STAGE_BUCKETS for x in ((ds(buckets[bk][0]), ds(buckets[bk][1])) if bk in buckets else ('', ''))]
+                + ['; '.join(qc), MODEL_VERSION, RUN_ID])
+else:
+    print('⚠️ district crop calendar file not found – Tab 8 will only hold GGCMI / national-window rows')
+# ---- states outside Tamil Nadu: one row per district × modelled crop from GGCMI (0.5°) or the broad national windows
+for x in DIST_TAB.itertuples():
+    if norm_state(x.state) == 'TAMIL NADU':
+        continue
+    lg = TEH[TEH.dlgd == x.dlgd].lgd.iloc[0]
+    for model in ['RICE'] + list(CROP_MODELS):
+        wins = sow_windows(model, x.state, lg, TODAY + dt.timedelta(days=120))
+        for nm, w, dur in wins:
+            dmin, dmax = (dur - 15, dur + 15) if dur else ((CROP_MODELS[model]['harvest']) if model in CROP_MODELS else (None, None))
+            hw = (w[0] + dt.timedelta(days=dmin), w[1] + dt.timedelta(days=dmax)) if dmin else None
+            DCAL_ROWS.append([x.state, x.slgd, x.district, x.dlgd, 'Rice' if model == 'RICE' else model, nm, '',
+                'GGCMI Phase 3 (0.5°) / national window', 'Low', 'no district-specific calendar loaded for this state', '',
+                wtxt(*w), wtxt(*hw) if hw else NA, f'{dmin}-{dmax}' if dmin else 'Not stated by source', '', '', '', '', 0, '', '', NA,
+                '', '', '', '', '', 'None', ''] + [''] * (2 * len(STAGE_BUCKETS)) + ['', MODEL_VERSION, RUN_ID])
+UNASSIGNED_OBS = [o for k_, o in enumerate(OBS_TEH) if k_ not in globals().get('OBS_ROW', {}) and o['crop'] in set(CAL.crop if CAL is not None else [])
+                  and norm_state(TEH.set_index('lgd').state.get(o['lgd'], '')) == 'TAMIL NADU']
+if UNASSIGNED_OBS:
+    print(f'   ⚠️ {len(UNASSIGNED_OBS)} observed tehsil plantings fall outside every TNAU window of their district (listed in QC_Summary)')
+T8_HEADER = ['State', 'State LGD Code', 'District', 'District LGD Code', 'Crop', 'Season (Pattam)', 'Irrigation',
+             'Calendar Source', 'Source Confidence (High / Medium / Low)', 'Source Note', 'Recommended Varieties (TNAU)',
+             'Ideal Sowing Window (current / next cycle)', 'Ideal Harvest Window', 'Ideal Crop Duration Days', 'Duration Source',
+             'Calendar Status (today)', 'Expected Stage by Calendar (not observed)',
+             'Observed Crop Area Ha (current season, satellite)', 'Tehsils with Observed Planting', 'Observed Planting Date (district median)',
+             'Sowing Deviation Days (+ late / − early)', 'Overall Timing Status (Early / On Time / Late)', 'Observed Current Stage (district)',
+             'Expected Harvest (from observed planting)', 'Days to Harvest', 'Next Operation', 'Next Operation Window',
+             'Machinery Need – Next Stage (Tillage / Seeding / Spraying / Harvesting / None)', 'Machinery Recommendation (crop & operation)'] + \
+            [f'{bk} – Ideal {se}' for bk in STAGE_BUCKETS for se in ('Start', 'End')] + ['QC Flags', 'Model Version', 'Run ID']
+T8_ROWS = DCAL_ROWS
+assert all(len(x) == len(T8_HEADER) for x in T8_ROWS), 'Tab 8 row width mismatch'
+print(f'✅ Tab 8 (district calendar): {len(T8_ROWS)} rows for {len({x[3] for x in T8_ROWS})} districts | source confidence: '
+      + ', '.join(f'{k} {v}' for k, v in DCAL_QC.items()) + f' | rows with observed planting: {sum(1 for x in T8_ROWS if x[19])}')
 
 
 # ===== CELL 11: Tabs 2–7 – index MoM tabs (one row per tehsil, 24 months across) =====
@@ -1977,7 +3071,17 @@ for i, lbl in enumerate(MONTH_LABELS):
     IDX_HEADER.append(f'{lbl} Value')
     if i > 0:
         IDX_HEADER.append(f'{lbl} MoM %')
-IDX_HEADER += ['QC Flags', 'Run ID']
+IDX_HEADER += ['QC Flags', 'Run ID', 'Latest MoM Δ (index points)', 'YoY Δ (index points)']   # v4.0 Δ columns appended
+
+def pct_idx(a, b):
+    """v4.0: % change of a vegetation index only when the baseline is positive and not near zero (≥ 0.05); NDWI / BSI are
+    usually negative, so their % changes are left empty – use the Δ (index-point) columns instead."""
+    if a is None or b is None or b < 0.05:
+        return None
+    return round((a - b) / b * 100, 1)
+
+def d_idx(a, b):
+    return None if (a is None or b is None) else round(a - b, 4)
 
 def trend_dir(vals, invert):
     a = [v for v in vals[-6:-3] if v is not None]
@@ -1993,11 +3097,13 @@ for idx in IDX6:
     rows, colours = [], []
     for ri, r in enumerate(TEH.itertuples()):
         vals, srcs = SERIES[idx][r.lgd]
-        dom = DOM.get(r.lgd, ('', '', ''))
+        dom = DOM[r.lgd]
         okv = [v for v, s_ in zip(vals, srcs) if v is not None]
         filled = [MONTH_LABELS[i] for i, s_ in enumerate(srcs) if s_ == FILL]
         missing = [MONTH_LABELS[i] for i, v in enumerate(vals) if v is None]
         qc = [f'{MONTH_LABELS[-1]} partial (to {TODAY:%d-%b})', 'tehsil cropland mean (not crop-specific)']
+        if DOM_NOTE.get(r.lgd):
+            qc.append(DOM_NOTE[r.lgd])
         if CL_HA.get(r.lgd, 0) < 1:
             qc.append('No cropland (WorldCover)')
         if filled:
@@ -2006,20 +3112,120 @@ for idx in IDX6:
             qc.append(f'Not available: {", ".join(missing)}')
         if idx == 'BSI':
             qc.append('BSI: lower = more crop cover')
-        yoy = pct(vals[-1], vals[-13]) if (srcs[-1] == SAT and srcs[-13] == SAT) else None
+        yoy_ok = srcs[-1] == SAT and srcs[-13] == SAT
+        yoy = pct_idx(vals[-1], vals[-13]) if yoy_ok else None
         row = [r.state, r.slgd, r.district, r.dlgd, r.tehsil, r.lgd, dom[0], dom[1], dom[2],
-               MONTH_LABELS[-1], r4(vals[-1]), pct(vals[-1], vals[-2]), yoy,
+               MONTH_LABELS[-1], r4(vals[-1]), pct_idx(vals[-1], vals[-2]), yoy,
                r4(float(np.mean(okv))) if okv else None, r4(min(okv)) if okv else None, r4(max(okv)) if okv else None,
                trend_dir(vals, invert=(idx == 'BSI')), srcs.count(SAT)]
         for i, v in enumerate(vals):
             row.append(r4(v))
             if i > 0:
-                row.append(pct(v, vals[i - 1]))
+                row.append(pct_idx(v, vals[i - 1]))
             if srcs[i] == FILL:
                 colours.append((ri + 1, VAL_COL[i], FILL))
-        rows.append(row + ['; '.join(qc), RUN_ID])
+        if idx in ('NDWI', 'BSI'):
+            qc.append(f'{idx} is usually negative – % changes left empty; use the Δ (index-point) columns')
+        rows.append(row + ['; '.join(qc), RUN_ID, d_idx(vals[-1], vals[-2]), d_idx(vals[-1], vals[-13]) if yoy_ok else None])
     IDX_ROWS[idx], IDX_COLOURS[idx] = rows, colours
-_cells = 57 * (len(T1_ROWS) + 1) + 52 * (len(T8_ROWS) + 1) + 6 * len(IDX_HEADER) * (len(TEH) + 1)
+# ---- v4.0 acceptance tests on the REAL output (run stops before writing if any fails) + QC summary + stage report
+H1 = {h: k for k, h in enumerate(T1_HEADER)}
+GENERIC_LABELS = ('cropland curve estimate', 'season calendar estimate', 'calendar estimate)', 'steady green canopy')
+RICE_ONLY = {'Puddling and transplanting', 'Establishment (recovery)', 'Panicle initiation – booting', 'Heading / flowering',
+             'Grain filling – milk', 'Grain filling – dough', 'Physiological maturity – harvest-ready'}
+GRAIN_WORDS = ('grain', 'milk', 'dough', 'heading', 'silking', 'tassel', 'anthesis')
+def _base_stage(v):
+    return str(v).split(' (')[0].split(' →')[0]
+def _date_ok(v):
+    if v in ('', None):
+        return True
+    try:
+        d = dt.date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return False
+    return dt.date(2014, 4, 3) <= d <= TODAY + dt.timedelta(days=400)
+ACCEPT = {}
+ACCEPT['T1 no epoch / out-of-range dates'] = [x[5] for x in T1_ROWS for k in (16, 17, 18, 26, 57, 58, 59, 60, 61) if not _date_ok(x[k])]
+ACCEPT['T2 no generic vegetation label as final stage'] = [x[5] for x in T1_ROWS if any(g in str(x[23]) for g in GENERIC_LABELS)] + \
+    [rw[5] for rw in IDX_ROWS['NDVI'] if any(g in str(rw[8]) for g in GENERIC_LABELS)]
+ACCEPT['T3 no rice stage on a non-rice crop'] = [x[5] for x in T1_ROWS if not str(x[7]).startswith('Rice') and _base_stage(x[23]) in RICE_ONLY]
+ACCEPT['T4 no grain-filling stage on perennial crops'] = [x[5] for x in T1_ROWS if ('Perennial' in str(x[7]) or 'Sugarcane' in str(x[7]))
+                                                         and any(w in str(x[23]).lower() for w in GRAIN_WORDS)]
+ACCEPT['T5 unidentified cropland has no crop-specific stage'] = [x[5] for x in T1_ROWS if x[9] in ('Active cropland, crop unknown',
+    'Candidate – flooded, no canopy rise yet', 'Insufficient data') and x[23] != U_IDENTITY]
+ACCEPT['T6 every record has a stage or explicit status'] = [x[5] for x in T1_ROWS if not str(x[23]).strip() or x[23] == UNC or
+                                                           not str(x[65]).strip()] + [rw[5] for rw in IDX_ROWS['NDVI'] if not str(rw[8]).strip()]
+ACCEPT['T7 no calendar-midpoint sowing date shown as actual'] = [x[5] for x in T1_ROWS if x[16] and 'Recommended sowing window only' in str(x[20])]
+ACCEPT['T8 identified area ≤ active cropland (no double counting)'] = [a['Tehsil LGD Code'] for a in AREA_ROWS
+    if a['Crop-specific identified ha'] > a['Active cultivated ha'] + max(1, 0.01 * a['Active cultivated ha'])]
+ACCEPT['T10 no % change on negative / near-zero index baselines'] = [rw[5] for idx in IDX6 for rw in IDX_ROWS[idx]
+    for k in range(len(MONTH_LABELS)) if k > 0 and rw[VAL_COL[k] + 1] is not None and (rw[VAL_COL[k - 1]] is None or rw[VAL_COL[k - 1]] < 0.05)]
+ACCEPT['T11 stage observation date ≤ latest acquisition date'] = [x[5] for x in T1_ROWS if x[26] and x[61] and str(x[26]) > str(x[61])]
+_H8 = {h: k for k, h in enumerate(T8_HEADER)}
+ACCEPT['T13 machinery only for a valid next operation'] = [(x[3], x[4], x[5]) for x in T8_ROWS
+    if x[_H8['Machinery Need – Next Stage (Tillage / Seeding / Spraying / Harvesting / None)']] not in ('None', '')
+    and not x[_H8['Machinery Recommendation (crop & operation)']]]
+ACCEPT['T12 district calendar windows consistent with crop durations'] = [(x[3], x[4], x[5]) for x in T8_ROWS
+    if ' to ' in str(x[_H8['Ideal Sowing Window (current / next cycle)']]) and ' to ' in str(x[_H8['Ideal Harvest Window']]) and not (
+        dt.datetime.strptime(x[_H8['Ideal Harvest Window']].split(' to ')[0], '%d-%b-%Y') >
+        dt.datetime.strptime(x[_H8['Ideal Sowing Window (current / next cycle)']].split(' to ')[0], '%d-%b-%Y'))]
+ACCEPT['T19 every district calendar row is sourced'] = [(x[3], x[4], x[5]) for x in T8_ROWS
+    if not str(x[_H8['Calendar Source']]).strip() or not str(x[_H8['Source Confidence (High / Medium / Low)']]).strip()]
+ACCEPT['T16 no duplicate (tehsil, crop) records'] = [k for k, n in Counter((x[5], crop_family(x[7])) for x in T1_ROWS).items() if n > 1]   # v4.8: by crop family
+_H8T = {h: k for k, h in enumerate(T8T_HEADER)}
+ACCEPT['T17 expected harvest not past while crop is before harvest'] = [x[5] for x in T8T_ROWS
+    if x[_H8T['Expected Harvest Date (adjusted)']] and str(x[_H8T['Expected Harvest Date (adjusted)']]) < str(TODAY)
+    and not any(w in str(x[8]) for w in ('Harvest', 'maturity', 'Maturity', 'unresolved', 'Fallow'))]
+_keys = [set(TEH.lgd), {x[5] for x in T1_ROWS}] + [{rw[5] for rw in IDX_ROWS[i]} for i in IDX6]
+ACCEPT['T14b Tab 8 districts are LGD districts'] = sorted({x[3] for x in T8_ROWS} - set(TEH.dlgd))
+ACCEPT['T14 consistent geographic keys across sheets'] = sorted(set.union(*_keys) - set.intersection(*_keys))
+ACCEPT['T15 model version + source on every record'] = [x[5] for x in T1_ROWS if x[53] != MODEL_VERSION or not str(x[54]).strip()]
+for k_, v_ in ACCEPT.items():
+    print(('   ✅ ' if not v_ else '   ❌ ') + k_ + ('' if not v_ else f' – {len(v_)} failures, e.g. {sorted(set(map(str, v_)))[:5]}'))
+if any(ACCEPT.values()):
+    raise RuntimeError('Acceptance tests failed – nothing written. See ❌ lines above.')
+
+# QC summary + stage report (written as extra sheets of the Excel artifact and as stage_report.md)
+_T1 = pd.DataFrame(T1_ROWS, columns=T1_HEADER)
+def _vc(col, df=None):
+    v = (df if df is not None else _T1)[col].replace('', '(blank)').value_counts()
+    return pd.DataFrame({'Value': v.index, 'Rows': v.values, '% rows': (100 * v.values / max(1, v.sum())).round(1)})
+_cat = lambda v: ('Satellite-observed' if v.startswith('Satellite') else 'Model-inferred' if v.startswith('Model') else
+                  'Field-verified' if v.startswith('Field') else 'Unresolved')
+_T1['Stage evidence class'] = _T1['Stage Verification Status'].map(_cat)
+_cropland_rows = _T1[_T1['Crop Presence Status'] != 'No active crop detected']
+QC_SUMMARY = pd.concat([
+    pd.DataFrame([{'Section': 'Missing fields', 'Item': c, 'Value': int((_T1[c].astype(str).str.strip() == '').sum())}
+                  for c in ['Crop', 'Crop Season', 'Final Crop Stage', 'Stage Estimation Method', 'Model Version', 'Source', 'Processing Date']]),
+    pd.DataFrame([{'Section': 'Crop identification status', 'Item': k, 'Value': v} for k, v in _T1['Crop Presence Status'].value_counts().items()]),
+    pd.DataFrame([{'Section': 'Stage verification', 'Item': k, 'Value': v} for k, v in _T1['Stage Verification Status'].value_counts().items()]),
+    pd.DataFrame([{'Section': 'Satellite freshness', 'Item': k, 'Value': v} for k, v in _T1['Satellite Freshness'].value_counts().items()]),
+    pd.DataFrame([{'Section': 'Unresolved reasons', 'Item': k.split(' → ')[0], 'Value': v}
+                  for k, v in _T1['Stage Unresolved Reason / Next Action'].replace('', None).dropna().value_counts().items()]),
+    pd.DataFrame([{'Section': 'Area reconciliation failures', 'Item': a['Tehsil'], 'Value': a['Overlap check']}
+                  for a in AREA_ROWS if a['Overlap check'] != 'OK']),
+    pd.DataFrame([{'Section': 'Acceptance tests', 'Item': k, 'Value': 'PASS' if not v else f'FAIL ({len(v)})'} for k, v in ACCEPT.items()]),
+    pd.DataFrame([{'Section': 'Observed planting outside every TNAU district window', 'Item': f"{o['lgd']} {o['crop']} {o['S']}",
+                   'Value': round(o['area'])} for o in UNASSIGNED_OBS]),
+    pd.DataFrame([{'Section': 'District calendar rows by source confidence', 'Item': k, 'Value': v} for k, v in DCAL_QC.items()]),
+    pd.DataFrame([{'Section': 'Duplicate spatial IDs', 'Item': 'Tehsil LGD codes appearing twice in TEH', 'Value': int(TEH.lgd.duplicated().sum())}]),
+], ignore_index=True)
+STAGE_REPORT = {
+    'Crop × stage': _T1.groupby(['Crop', 'Final Crop Stage']).size().reset_index(name='Rows'),
+    'District × stage': _T1.groupby(['District', 'Crop', 'Final Crop Stage']).size().reset_index(name='Rows'),
+    'Stage evidence share': _vc('Stage evidence class'),
+    'Stage evidence share (area)': (_cropland_rows.groupby('Stage evidence class')['Estimated Crop Area Ha'].sum().round(0)
+                                    .reset_index(name='Area ha')),
+    'Stage confidence': _T1['Growth Stage Confidence'].replace('', np.nan).astype(float).describe().round(1).reset_index(),
+    'Crop ID confidence': _T1['Crop Identification Confidence'].replace('', np.nan).astype(float).describe().round(1).reset_index(),
+    'Latest observation': pd.DataFrame([{'Latest S2 acquisition (any tehsil)': max([d for d in _T1['Latest S2 Acquisition Date'] if d], default=''),
+                                         'Latest S1 acquisition (any tehsil)': max([d for d in _T1['Latest S1 Acquisition Date'] if d], default=''),
+                                         'Median days since usable observation': pd.to_numeric(_T1['Days Since Observation'], errors='coerce').median()}]),
+}
+_sh = _vc('Stage evidence class')
+print('📊 Stage evidence (rows): ' + ', '.join(f"{a} {b}%" for a, b in zip(_sh['Value'], _sh['% rows'])))
+print('   Dominant crops:', Counter(d[0] if not d[0].startswith('Not established') else 'Not established' for d in DOM.values()).most_common(8))
+_cells = len(T1_HEADER) * (len(T1_ROWS) + 1) + len(T8_HEADER) * (len(T8_ROWS) + 1) + 6 * len(IDX_HEADER) * (len(TEH) + 1)
 print(f'✅ Index tabs ready ({len(IDX_HEADER)} cols) | workbook ≈ {_cells / 1e6:.2f} M cells (Google Sheets limit 10 M)')
 
 
@@ -2065,24 +3271,39 @@ for ref in REFERENCE_AREAS:
     if not len(teh):
         continue
     keep = set(teh.lgd)
-    est = sum(x[12] or 0 for x in T1_ROWS if x[7] == 'Rice (paddy)' and x[5] in keep)   # standing + recent + harvested paddy
-    old = sum((fnum(SAT_MAPS.get(l, {}).get('rice_frac_v30')) or 0) * GEO_AREA_HA.get(l, 0) for l in teh.lgd)
+    est = sum(x[12] or 0 for x in T1_ROWS if x[7].startswith('Rice (paddy)') and x[5] in keep)   # standing + recent + harvested paddy
+    old = (sum((fnum(SAT_MAPS.get(l, {}).get('rice_frac_v30')) or 0) * GEO_AREA_HA.get(l, 0) for l in teh.lgd)
+           if RICE_CALIBRATE else None)                       # v4.4: the v3.0 layer is computed only in calibration runs
     ratio = est / ref['ha'] if ref['ha'] else None
-    verdict = ('within reference' if ref['kind'] == 'upper_bound' and est <= ref['ha'] else
+    # v4.3: an all-season upper bound can only catch an OVERcount – say so, with the share, instead of a bare 'within reference'
+    verdict = (f'below upper bound ({ratio:.0%} of it) – this check cannot detect an undercount'
+               if ref['kind'] == 'upper_bound' and est <= ref['ha'] else
                'EXCEEDS upper bound' if ref['kind'] == 'upper_bound' else
                'consistent (±30 %)' if ratio and 0.7 <= ratio <= 1.3 else 'INCONSISTENT (>30 % off)')
     REF_ROWS.append({'Scope': ref['scope'], 'Reference': ref['what'], 'Reference ha': ref['ha'], 'As of': ref['date'],
-                     'Source': ref['source'], 'v3.0 rule ha (same run)': round(old), 'Current-rule estimate ha': round(est),
+                     'Source': ref['source'], 'v3.0 rule ha (same run)': round(old) if old is not None else 'not computed', 'Current-rule estimate ha': round(est),
                      'Estimate / reference': round(ratio, 2) if ratio else '', 'Verdict': verdict,
-                     'Note': 'Partial coverage if the run is filtered to some states/districts' if STATE_FILTER else ''})
-STAGE_KIND = Counter((x[7], 'single stage' if (x[23] != UNC and '(transition)' not in x[23]) else
-                      'transition' if x[23] != UNC else 'not determined') for x in T1_ROWS)
+                     'Note': 'Partial coverage if the run is filtered to some states/districts' if STATE_FILTER else '',
+                     **({f'Calibration {cs} ha': round(sum((fnum(SAT_MAPS.get(l, {}).get(f'rice_cal_{k}')) or 0) * GEO_AREA_HA.get(l, 0)
+                                                               for l in teh.lgd)) for k, cs in enumerate(RICE_CAL_SETS)} if RICE_CALIBRATE else {}),
+                     **({f'Calibration {cs} no water check ha': round(sum((fnum(SAT_MAPS.get(l, {}).get(f'rice_calnw_{k}')) or 0) *
+                         GEO_AREA_HA.get(l, 0) for l in teh.lgd)) for k, cs in enumerate(RICE_CAL_SETS)} if RICE_CALIBRATE else {})})
+STAGE_KIND = Counter((x[7], x[65]) for x in T1_ROWS)
 GATE = Counter(q.split(':')[0] for x in T1_ROWS for q in str(x[51]).split('; ') if 'stage rejected' in q)
 VAL_SUMMARY = pd.DataFrame([{'Crop': k[0], 'Stage result': k[1], 'Rows': v} for k, v in sorted(STAGE_KIND.items())])
 print('📏 Reference checks:')
 for rr in REF_ROWS:
-    print(f"   {rr['Scope']}: old v3.0 rule {rr['v3.0 rule ha (same run)']:,} ha → current rule {rr['Current-rule estimate ha']:,} ha vs {rr['Reference']} "
+    _o = rr['v3.0 rule ha (same run)']
+    print(f"   {rr['Scope']}: old v3.0 rule {f'{_o:,} ha' if isinstance(_o, (int, float)) else _o} → current rule {rr['Current-rule estimate ha']:,} ha vs {rr['Reference']} "
           f"{rr['Reference ha']:,} ha → {rr['Verdict']}")
+if RICE_CALIBRATE:
+    print('🎚️ Rice threshold calibration (VH flood, VV flood, drop, rise) → paddy ha this season (standing + harvested + recently flooded):')
+    for rr in REF_ROWS:
+        print(f"   {rr['Scope']} (reference {rr['Reference ha']:,} ha, {rr['Reference']}):")
+        for k, cs in enumerate(RICE_CAL_SETS):
+            v = rr[f'Calibration {cs} ha']; v2 = rr.get(f'Calibration {cs} no water check ha', 0)
+            print(f"      {cs}: {v:,} ha = {v / rr['Reference ha']:.0%} of reference | without the optical water check: {v2:,} ha "
+                  f"= {v2 / rr['Reference ha']:.0%}")
 print('🚦 Publish gate rejections:', dict(GATE) or 'none')
 
 DATA_SOURCES = pd.DataFrame([
@@ -2095,8 +3316,10 @@ DATA_SOURCES = pd.DataFrame([
      'Earth Engine', 'Generic classes (crops / flooded vegetation), not crop types; cloud-limited', 'Current-season corroboration of rice pixels'),
     ('ESA WorldCereal', 'ESA', '2021 v100', '10 m', 'seasonal', '2021', 'Earth Engine', 'Historical 2021 map; wheat/barley not separable',
      'Historical maize / winter-cereal location (with current activity only)'),
-    ('IFPRI SPAM', 'IFPRI', '2020 V2r2', '~10 km', 'static', 'c. 2019-21', 'Harvard Dataverse (manual download)',
-     'Modelled allocation, coarse', 'Probable crop mix only'),
+    ('CROPGRIDS', 'Tang et al. 2024 (Sci. Data)', 'v1.07', '0.05° (~5.6 km)', 'static', 'c. 2020', 'HTTP (UC Davis mirror / figshare)',
+     'Modelled from statistics; minor crops spread thinly', 'PRIOR candidates only – never creates a crop row'),
+    ('IFPRI SPAM', 'IFPRI', '2020 V2r2', '~10 km', 'static', 'c. 2019-21', 'Harvard Dataverse (manual download, optional)',
+     'Modelled allocation, coarse', 'PRIOR candidates only (overrides CROPGRIDS if supplied)'),
     ('ERA5-Land daily', 'ECMWF / Copernicus', 'DAILY_AGGR', '11.1 km', 'daily (~5-day latency)', f'to {_era_last}', 'Earth Engine',
      'Reanalysis, not station data', 'Rainfall, air temperature, normals, GDD'),
     ('CHIRPS daily', 'UCSB-CHG', '2.0', '~5.5 km', 'daily (weeks latency)', f'to {_ch_last}', 'Earth Engine', 'Latency',
@@ -2139,8 +3362,18 @@ def get_ws(title, nrows, ncols):
 def write_tab(title, header, rows, colours=None):
     ws = get_ws(title, len(rows) + 1, len(header))
     data = [header] + [[clean(v) for v in row] for row in rows]
-    for i in range(0, len(data), 3000):
-        ws.update(range_name=f'A{i + 1}', values=data[i:i + 3000], value_input_option='USER_ENTERED')
+    # v4.8: chunks capped at ~2 MB of JSON (and 3,000 rows). All-India Tab 1 (~40,000 rows with long evidence text) would exceed
+    #       the Sheets API request size in fixed 3,000-row chunks.
+    i, n_ = 0, len(data)
+    while i < n_:
+        j, size = i, 0
+        while j < n_ and j - i < 3000:
+            size += len(json.dumps(data[j], default=str)) + 2
+            if size > 2_000_000 and j > i:
+                break
+            j += 1
+        ws.update(range_name=f'A{i + 1}', values=data[i:j], value_input_option='USER_ENTERED')
+        i = j
         time.sleep(1.5)
     ws.format('1:1', {'textFormat': {'bold': True}, 'wrapStrategy': 'WRAP',
                       'backgroundColor': {'red': 0.85, 'green': 0.92, 'blue': 0.83}})
@@ -2177,12 +3410,37 @@ with pd.ExcelWriter(XLSX) as xw:
     VAL_SUMMARY.to_excel(xw, sheet_name='Validation', index=False, startrow=8 + len(REF_ROWS))
     pd.DataFrame([{'QC gate': k, 'Stages rejected': v} for k, v in GATE.items()]).to_excel(
         xw, sheet_name='Validation', index=False, startrow=12 + len(REF_ROWS) + len(VAL_SUMMARY))
+    QC_SUMMARY.to_excel(xw, sheet_name='QC_Summary', index=False)                       # v4.0
+    _r0 = 0
+    for _t, _df in STAGE_REPORT.items():
+        pd.DataFrame({_t: []}).to_excel(xw, sheet_name='Stage_Report', index=False, startrow=_r0)
+        _df.to_excel(xw, sheet_name='Stage_Report', index=False, startrow=_r0 + 1)
+        _r0 += len(_df) + 4
+    PHENO_DB.to_excel(xw, sheet_name='Crop_Phenology_DB', index=False)
+    if CAL is not None:
+        CAL.to_excel(xw, sheet_name='District_Calendar_Source', index=False)          # v4.1 sourced calendar used for Tab 8
+PHENO_DB.to_csv(f'{WORK_DIR}/crop_phenology_db.csv', index=False)
+with open(f'{WORK_DIR}/stage_report.md', 'w') as fh:
+    fh.write(f'# CropIntel stage report – {RUN_ID} ({MODEL_VERSION})\n\n')
+    for _t, _df in [('QC summary', QC_SUMMARY)] + list(STAGE_REPORT.items()):
+        fh.write(f'## {_t}\n\n' + _df.head(400).to_markdown(index=False) + '\n\n')
+print('💾 QC summary, stage report and phenology DB saved next to the workbook')
 print('💾 Excel copy saved:', XLSX, '(uploaded as a workflow artifact)')
 
 try:
     for title, header, rows, colours in TABS:
         write_tab(title, header, rows, colours)
     print(f'✅ Done – {RUN_ID}  https://docs.google.com/spreadsheets/d/{SHEET_ID}')
+    # v4.8 run summary – the workflow commits it to data/last_run.json: a record of every published run AND repository activity,
+    #      without which GitHub switches scheduled workflows off after 60 days (monthly runs alone are not "activity")
+    with open(f'{WORK_DIR}/last_run.json', 'w') as fh:
+        json.dump(dict(run_id=RUN_ID, run_date=str(TODAY), model_version=MODEL_VERSION, season=SEASON,
+                       states=sorted({str(x[0]) for x in T1_ROWS}), tehsils=len({x[5] for x in T1_ROWS}),
+                       tab1_rows=len(T1_ROWS), tab8_rows=len(T8_ROWS),
+                       extraction_coverage=globals().get('EXTRACT_COVERAGE'),
+                       stage_evidence=dict(Counter(x[65] for x in T1_ROWS)),
+                       reference_checks=[{k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in r_.items()}
+                                         for r_ in REF_ROWS]), fh, indent=1, default=str)
 except gspread.exceptions.APIError as e:
     print('⛔ Google Sheets API error – the Excel copy (workflow artifact) still has all results:', str(e)[:300])
     raise
